@@ -1,6 +1,8 @@
 package internal
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -11,9 +13,16 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+type PortalConfig struct {
+	StartURL string `yaml:"start-url"`
+	Region   string `yaml:"region,omitempty"`
+}
+
 type AppConfig struct {
-	StartUrl string `yaml:"start-url"`
-	Region   string `yaml:"region"`
+	StartUrl      string                  `yaml:"start-url,omitempty"`
+	Region        string                  `yaml:"region,omitempty"`
+	DefaultPortal string                  `yaml:"default-portal,omitempty"`
+	Portals       map[string]PortalConfig `yaml:"portals,omitempty"`
 }
 
 func promptStartUrl(prompt Prompt, dfault string) string {
@@ -82,21 +91,82 @@ func ReadConfig(filePath string) *AppConfig {
 	return &appConfig
 }
 
-func writeConfig(filePath string, ac AppConfig) error {
-	bytes, err := yaml.Marshal(ac)
-	check(err)
+func ReadAppConfig(configPath string) (AppConfig, error) {
+	filePath := ConfigFilePath(configPath)
+	bytes, err := os.ReadFile(filePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return AppConfig{}, nil
+		}
+		return AppConfig{}, fmt.Errorf("read config %q: %w", filePath, err)
+	}
+	var appConfig AppConfig
+	if err := yaml.Unmarshal(bytes, &appConfig); err != nil {
+		return AppConfig{}, fmt.Errorf("parse config %q: %w", filePath, err)
+	}
+	return appConfig, nil
+}
 
+func WriteAppConfig(configPath string, cfg AppConfig) error {
+	bytes, err := yaml.Marshal(cfg)
+	if err != nil {
+		return fmt.Errorf("marshal config: %w", err)
+	}
+	filePath := ConfigFilePath(configPath)
+	if err := writeFileAtomic(filePath, bytes, 0600); err != nil {
+		return fmt.Errorf("write config %q: %w", filePath, err)
+	}
+	return nil
+}
+
+func writeFileAtomic(filePath string, data []byte, perm os.FileMode) error {
 	// Use OS-specific separators for Windows support.
 	base := filepath.Dir(filePath)
-	err = os.MkdirAll(base, 0755)
-	check(err)
+	if err := os.MkdirAll(base, 0700); err != nil {
+		return err
+	}
 
-	err = os.WriteFile(filePath, bytes, 0755)
-	check(err)
+	tmp, err := os.CreateTemp(base, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
 
-	zap.S().Infof("Config file generated: %s", filePath)
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, filePath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
 
-	return err
+func writeConfig(filePath string, ac AppConfig) error {
+	target := ConfigFilePath(filePath)
+	if err := WriteAppConfig(target, ac); err != nil {
+		return err
+	}
+	zap.S().Infof("Config file generated: %s", target)
+	return nil
 }
 
 func ConfigFilePath(configPath string) string {
