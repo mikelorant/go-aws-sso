@@ -1,14 +1,20 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"strings"
+	"text/tabwriter"
 	"time"
 
+	"github.com/aws/aws-sdk-go/aws/awserr"
 	"github.com/aws/aws-sdk-go/service/sso"
 	"github.com/aws/aws-sdk-go/service/sso/ssoiface"
 	"github.com/aws/aws-sdk-go/service/ssooidc/ssooidciface"
+	"github.com/lithammer/fuzzysearch/fuzzy"
 	. "github.com/theurichde/go-aws-sso/internal"
 	. "github.com/theurichde/go-aws-sso/pkg/sso"
 	"github.com/urfave/cli/v2"
@@ -21,24 +27,48 @@ var (
 	version = "dev"
 	commit  = "unknown"
 	date    = time.Now().String()
+
+	stdinIsTerminal = func() bool {
+		info, err := os.Stdin.Stat()
+		return err == nil && info.Mode()&os.ModeCharDevice != 0
+	}
+	stdoutIsTerminal = func() bool {
+		info, err := os.Stdout.Stat()
+		return err == nil && info.Mode()&os.ModeCharDevice != 0
+	}
 )
 
 func main() {
+	app := buildApp()
+	if err := app.Run(os.Args); err != nil {
+		// Write to stderr directly so --quiet (zap.NewNop) cannot hide errors or exit 0.
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
 
+func buildApp() *cli.App {
 	configFlags := []cli.Flag{
-		altsrc.NewStringFlag(&cli.StringFlag{
+		&cli.StringFlag{
 			Name:    "start-url",
 			Aliases: []string{"u"},
 			Usage:   "set / override the SSO login start-url. (Example: https://my-login.awsapps.com/start#/)",
-		}),
-		altsrc.NewStringFlag(&cli.StringFlag{
+		},
+		&cli.StringFlag{
 			Name:    "region",
 			Aliases: []string{"r"},
 			Usage:   "set / override the AWS region",
-		}),
+		},
 	}
 
-	initialFlags := []cli.Flag{
+	portalFlag := &cli.StringFlag{
+		Name:  "portal",
+		Usage: "select or override the configured SSO portal for this invocation",
+	}
+
+	// Only apply altsrc to non-portal flags so top-level YAML region/start-url
+	// never masquerades as an explicit CLI override for multi-portal configs.
+	yamlBackedFlags := []cli.Flag{
 		altsrc.NewStringFlag(&cli.StringFlag{
 			Name:    "profile",
 			Aliases: []string{"p"},
@@ -49,30 +79,50 @@ func main() {
 			Name:  "persist",
 			Usage: "whether or not you want to write your short-living credentials to ~/.aws/credentials",
 		}),
+	}
+
+	commonFlags := []cli.Flag{
 		&cli.BoolFlag{
-			Name:     "force",
-			Usage:    "removes the temporary access token and forces the retrieval of a new token",
-			Value:    false,
-			Hidden:   false,
-			Required: false,
+			Name:  "force",
+			Usage: "removes the temporary access token and forces the retrieval of a new token",
+			Value: false,
 		},
 		&cli.BoolFlag{
-			Name:     "debug",
-			Usage:    "enables debug logging",
-			Value:    false,
-			Hidden:   false,
-			Required: false,
+			Name:  "debug",
+			Usage: "enables debug logging",
+			Value: false,
 		},
 		&cli.BoolFlag{
-			Name:     "headless",
-			Usage:    "show the verification URL without opening it in a browser",
-			Value:    false,
-			Hidden:   false,
-			Required: false,
+			Name:  "headless",
+			Usage: "show the verification URL without opening it in a browser",
+			Value: false,
 		},
 	}
 
-	initialFlags = append(configFlags, initialFlags...)
+	initialFlags := append([]cli.Flag{}, configFlags...)
+	initialFlags = append(initialFlags, yamlBackedFlags...)
+	initialFlags = append(initialFlags, commonFlags...)
+
+	assumeExtraFlags := []cli.Flag{
+		portalFlag,
+		altsrc.NewStringFlag(&cli.StringFlag{
+			Name:    "role-name",
+			Aliases: []string{"n"},
+			Usage:   "The role name you want to assume",
+		}),
+		altsrc.NewStringFlag(&cli.StringFlag{
+			Name:    "account-id",
+			Aliases: []string{"a"},
+			Usage:   "The account id where your role lives in",
+		}),
+		&cli.BoolFlag{
+			Name:    "quiet",
+			Usage:   "disables logger output",
+			Aliases: []string{"q"},
+			Value:   false,
+		},
+	}
+	assumeYamlFlags := append(append([]cli.Flag{}, yamlBackedFlags...), assumeExtraFlags[1:3]...)
 
 	cli.VersionPrinter = func(c *cli.Context) {
 		fmt.Printf("Version: %s\nCommit: %s\nBuild Time: %s\n", version, commit, date)
@@ -99,22 +149,120 @@ func main() {
 			},
 		},
 		{
+			Name:  "portal",
+			Usage: "Manage configured SSO portals",
+			Subcommands: []*cli.Command{
+				{
+					Name:      "add",
+					Usage:     "Add a named SSO portal to the configuration",
+					ArgsUsage: "[name]",
+					Flags: append(append([]cli.Flag{}, configFlags...), &cli.BoolFlag{
+						Name:  "default",
+						Usage: "set this portal as the default-portal in config",
+					}),
+					Action: func(c *cli.Context) error {
+						return portalAdd(
+							os.Stdout,
+							flagString(c, "config-path"),
+							c.Args().First(),
+							c.String("start-url"),
+							c.String("region"),
+							c.Bool("default"),
+							isInteractive(c),
+							Prompter{},
+						)
+					},
+				},
+				{
+					Name:  "list",
+					Usage: "List configured SSO portals and their local authentication status",
+					Action: func(c *cli.Context) error {
+						return portalList(os.Stdout, os.Stderr, flagString(c, "config-path"))
+					},
+				},
+				{
+					Name:      "use",
+					Usage:     "Set the active SSO portal",
+					ArgsUsage: "[name]",
+					Action: func(c *cli.Context) error {
+						return portalUse(
+							os.Stdout,
+							flagString(c, "config-path"),
+							c.Args().First(),
+							isInteractive(c),
+							Prompter{},
+						)
+					},
+				},
+				{
+					Name:      "show",
+					Usage:     "Show details for a configured SSO portal",
+					ArgsUsage: "[name]",
+					Action: func(c *cli.Context) error {
+						return portalShow(
+							os.Stdout,
+							flagString(c, "config-path"),
+							c.Args().First(),
+							flagString(c, "portal"),
+						)
+					},
+				},
+				{
+					Name:      "edit",
+					Usage:     "Edit a configured SSO portal",
+					ArgsUsage: "[name]",
+					Flags:     configFlags,
+					Action: func(c *cli.Context) error {
+						return portalEdit(
+							os.Stdout,
+							flagString(c, "config-path"),
+							c.Args().First(),
+							c.String("start-url"),
+							c.IsSet("start-url"),
+							c.String("region"),
+							c.IsSet("region"),
+							isInteractive(c),
+							Prompter{},
+						)
+					},
+				},
+				{
+					Name:      "remove",
+					Usage:     "Remove a configured SSO portal without deleting AWS credential profiles",
+					ArgsUsage: "<name>",
+					Action: func(c *cli.Context) error {
+						return portalRemove(os.Stdout, flagString(c, "config-path"), c.Args().First())
+					},
+				},
+			},
+		},
+		{
 			Name:        "refresh",
 			Usage:       "Refresh your previously used credentials.",
 			Description: "Refreshes the short living credentials based on your last account and role.",
 			Action: func(context *cli.Context) error {
 				initializeLogger(context)
-				if err := ensureConfigFile(context); err != nil {
+				portal, err := resolvePortalForCommand(context, false)
+				if err != nil {
 					return err
 				}
-				checkMandatoryFlags(context)
-				applyForceFlag(context)
-				oidcApi, ssoApi := InitClients(context.String("region"))
-				RefreshCredentials(oidcApi, ssoApi, context)
+				LoadRuntimeConfig(context.Bool("headless"))
+				applyForceFlagForPortal(context.Bool("force"), portal, flagString(context, "config-path"))
+				oidcApi, ssoApi := InitClients(portal.Region)
+				RefreshCredentialsForPortal(
+					oidcApi,
+					ssoApi,
+					Time{},
+					portal,
+					flagString(context, "profile"),
+					flagString(context, "config-path"),
+					context.Bool("persist"),
+					Prompter{},
+				)
 				return nil
 			},
-			Before: readConfigFile(initialFlags),
-			Flags:  initialFlags,
+			Before: readConfigFile(yamlBackedFlags),
+			Flags:  append(append([]cli.Flag{}, initialFlags...), portalFlag),
 		},
 		{
 			Name:        "assume",
@@ -122,45 +270,37 @@ func main() {
 			Description: "Assume directly into an account and SSO role",
 			Action: func(context *cli.Context) error {
 				initializeLogger(context)
-				if err := ensureConfigFile(context); err != nil {
+				portal, err := resolvePortalForCommand(context, false)
+				if err != nil {
 					return err
 				}
-				checkMandatoryFlags(context)
-				applyForceFlag(context)
-				oidcApi, ssoApi := InitClients(context.String("region"))
-				AssumeDirectly(oidcApi, ssoApi, context)
+				LoadRuntimeConfig(context.Bool("headless"))
+				applyForceFlagForPortal(context.Bool("force"), portal, flagString(context, "config-path"))
+				oidcApi, ssoApi := InitClients(portal.Region)
+				AssumeDirectlyForPortal(
+					oidcApi,
+					ssoApi,
+					Time{},
+					portal,
+					flagString(context, "account-id"),
+					flagString(context, "role-name"),
+					flagString(context, "profile"),
+					flagString(context, "config-path"),
+					context.Bool("persist"),
+					context.Bool("quiet"),
+				)
 				return nil
 			},
-			Before: readConfigFile(initialFlags),
-			Flags: append(initialFlags, []cli.Flag{
-				altsrc.NewStringFlag(&cli.StringFlag{
-					Name:    "role-name",
-					Aliases: []string{"n"},
-					Usage:   "The role name you want to assume",
-				}),
-				altsrc.NewStringFlag(&cli.StringFlag{
-					Name:    "account-id",
-					Aliases: []string{"a"},
-					Usage:   "The account id where your role lives in",
-				}),
-				&cli.BoolFlag{
-					Name:     "quiet",
-					Usage:    "disables logger output",
-					Aliases:  []string{"q"},
-					Value:    false,
-					Hidden:   false,
-					Required: false,
-				},
-			}...),
+			Before: readConfigFile(assumeYamlFlags),
+			Flags:  append(append([]cli.Flag{}, initialFlags...), assumeExtraFlags...),
 		},
 	}
 
-	app := &cli.App{
+	return &cli.App{
 		Name:                 "go-aws-sso",
 		Usage:                "Retrieve short-living credentials via AWS SSO & SSOOIDC",
 		EnableBashCompletion: true,
 		Action: func(context *cli.Context) error {
-
 			initializeLogger(context)
 
 			if len(context.Args().Slice()) != 0 {
@@ -169,14 +309,35 @@ func main() {
 				os.Exit(1)
 			}
 
-			if err := ensureConfigFile(context); err != nil {
+			interactive := isInteractive(context)
+			portal, err := resolvePortalForCommand(context, interactive)
+			if errors.Is(err, ErrNoPortalsConfigured) {
+				if !interactive {
+					return err
+				}
+				if err := ensureConfigFile(context); err != nil {
+					return err
+				}
+				checkMandatoryFlags(context)
+				portal, err = resolvePortalForCommand(context, false)
+			}
+			if err != nil {
 				return err
 			}
-			checkMandatoryFlags(context)
 
-			oidcApi, ssoApi := InitClients(context.String("region"))
-			applyForceFlag(context)
-			start(oidcApi, ssoApi, context, Prompter{})
+			oidcApi, ssoApi := InitClients(portal.Region)
+			applyForceFlagForPortal(context.Bool("force"), portal, flagString(context, "config-path"))
+			startForPortal(
+				oidcApi,
+				ssoApi,
+				Time{},
+				portal,
+				flagString(context, "profile"),
+				flagString(context, "config-path"),
+				context.Bool("persist"),
+				context.Bool("headless"),
+				Prompter{},
+			)
 			return nil
 		},
 		Flags: append([]cli.Flag{
@@ -184,16 +345,391 @@ func main() {
 				Name:  "config-path",
 				Usage: "path to the YAML config file (defaults to the OS user config directory/go-aws-sso/config.yml)",
 			},
+			portalFlag,
 		}, initialFlags...),
 		Commands: commands,
-		Before:   readConfigFile(initialFlags),
+		Before:   readConfigFile(yamlBackedFlags),
 		Version:  version,
 	}
+}
 
-	err := app.Run(os.Args)
-	if err != nil {
-		zap.S().Fatal(err)
+func flagString(c *cli.Context, name string) string {
+	if c == nil {
+		return ""
 	}
+	for _, ctx := range c.Lineage() {
+		if ctx.IsSet(name) {
+			return ctx.String(name)
+		}
+	}
+	return c.String(name)
+}
+
+func isInteractive(c *cli.Context) bool {
+	if c != nil && c.Bool("quiet") {
+		return false
+	}
+	return stdinIsTerminal() && stdoutIsTerminal()
+}
+
+func resolvePortalForCommand(c *cli.Context, interactive bool) (PortalContext, error) {
+	return resolvePortalForCommandWithPrompter(c, interactive, Prompter{})
+}
+
+func loadValidatedConfig(configPath string) (AppConfig, error) {
+	cfg, err := ReadAppConfig(configPath)
+	if err != nil {
+		return AppConfig{}, err
+	}
+	if err := ValidateAppConfig(cfg); err != nil {
+		return AppConfig{}, err
+	}
+	return cfg, nil
+}
+
+func resolvePortalForCommandWithPrompter(c *cli.Context, interactive bool, prompter Prompt) (PortalContext, error) {
+	configPath := flagString(c, "config-path")
+	cfg, err := loadValidatedConfig(configPath)
+	if err != nil {
+		return PortalContext{}, err
+	}
+
+	opts := PortalResolveOptions{
+		ExplicitPortal:   flagString(c, "portal"),
+		StartURLOverride: flagString(c, "start-url"),
+		RegionOverride:   flagString(c, "region"),
+		ConfigPath:       configPath,
+		Interactive:      interactive,
+	}
+
+	portal, err := ResolvePortal(cfg, opts)
+	if errors.Is(err, ErrPortalSelectionRequired) {
+		names := SortedPortalNames(cfg)
+		if interactive {
+			selected, selectErr := selectPortal(names, prompter)
+			if selectErr != nil {
+				return PortalContext{}, selectErr
+			}
+			opts.ExplicitPortal = selected
+			// One-off interactive fallback intentionally does not persist .active-portal.
+			return ResolvePortal(cfg, opts)
+		}
+		return PortalContext{}, fmt.Errorf("%w: available portals are [%s]; pass --portal <name> or run 'go-aws-sso portal use <name>'", err, strings.Join(names, ", "))
+	}
+	return portal, err
+}
+
+func selectPortal(names []string, prompter Prompt) (string, error) {
+	idx, _ := prompter.Select("Select an SSO portal", names, func(input string, index int) bool {
+		return fuzzy.MatchFold(input, names[index])
+	})
+	if idx < 0 || idx >= len(names) {
+		return "", fmt.Errorf("invalid portal selection index %d", idx)
+	}
+	return names[idx], nil
+}
+
+func promptForRegion(prompter Prompt) string {
+	_, region := prompter.Select("Select your AWS Region. Hint: FuzzySearch supported", AwsRegions, func(input string, index int) bool {
+		return fuzzy.MatchFold(input, AwsRegions[index])
+	})
+	return region
+}
+
+func resolvePortalAddInputs(name, startURL, region, defaultRegion string, interactive bool, prompter Prompt) (string, string, error) {
+	if strings.TrimSpace(startURL) == "" {
+		if !interactive {
+			return "", "", fmt.Errorf("--start-url is required when adding portal %q non-interactively", name)
+		}
+		startURL = strings.TrimSpace(prompter.Prompt("SSO Start URL", ""))
+	}
+	if strings.TrimSpace(region) == "" {
+		if interactive {
+			region = promptForRegion(prompter)
+		} else if strings.TrimSpace(defaultRegion) != "" {
+			region = defaultRegion
+		} else {
+			return "", "", fmt.Errorf("--region is required when adding portal %q non-interactively", name)
+		}
+	}
+	return startURL, region, nil
+}
+
+func portalAdd(out io.Writer, configPath, name, startURL, region string, setDefault, interactive bool, prompter Prompt) error {
+	cfg, err := loadValidatedConfig(configPath)
+	if err != nil {
+		return err
+	}
+
+	if name == "" {
+		if !interactive {
+			return errors.New("portal name is required (usage: go-aws-sso portal add <name> --start-url <url> --region <region>)")
+		}
+		name = strings.TrimSpace(prompter.Prompt("Portal name", ""))
+	}
+	if err := ValidatePortalName(name); err != nil {
+		return err
+	}
+	if _, exists := cfg.Portals[name]; exists {
+		return fmt.Errorf("portal %q already exists", name)
+	}
+
+	startURL, region, err = resolvePortalAddInputs(name, startURL, region, cfg.Region, interactive, prompter)
+	if err != nil {
+		return err
+	}
+
+	if err := AddPortal(&cfg, name, startURL, region); err != nil {
+		return err
+	}
+	if setDefault {
+		cfg.DefaultPortal = name
+	}
+	if err := ValidateAppConfig(cfg); err != nil {
+		return err
+	}
+	if err := WriteAppConfig(configPath, cfg); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "Added portal %q (%s)\n", name, region)
+	return nil
+}
+
+func portalList(out, errOut io.Writer, configPath string) error {
+	cfg, err := loadValidatedConfig(configPath)
+	if err != nil {
+		return err
+	}
+
+	if len(cfg.Portals) == 0 {
+		if strings.TrimSpace(cfg.StartUrl) == "" {
+			fmt.Fprintln(out, "No portals configured.")
+			return nil
+		}
+		w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(w, "  PORTAL\tREGION\tAUTHENTICATION")
+		fmt.Fprintf(w, "* default\t%s\t%s\n", cfg.Region, CacheAuthStatus(cfg.StartUrl, cfg.Region, configPath))
+		return w.Flush()
+	}
+
+	active, err := ReadActivePortal(configPath)
+	if err != nil {
+		return err
+	}
+	marked := ""
+	if active != "" {
+		if _, ok := cfg.Portals[active]; ok {
+			marked = active
+		} else if errOut != nil {
+			fmt.Fprintf(errOut, "Warning: active portal %q is not defined in config; run 'go-aws-sso portal use <name>' to update it.\n", active)
+		}
+	} else if cfg.DefaultPortal != "" {
+		marked = cfg.DefaultPortal
+	}
+
+	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "  PORTAL\tREGION\tAUTHENTICATION")
+	for _, name := range SortedPortalNames(cfg) {
+		p := cfg.Portals[name]
+		region := p.Region
+		if region == "" {
+			region = cfg.Region
+		}
+		marker := " "
+		if name == marked {
+			marker = "*"
+		}
+		fmt.Fprintf(w, "%s %s\t%s\t%s\n", marker, name, region, CacheAuthStatus(p.StartURL, region, configPath))
+	}
+	return w.Flush()
+}
+
+func portalUse(out io.Writer, configPath, name string, interactive bool, prompter Prompt) error {
+	cfg, err := loadValidatedConfig(configPath)
+	if err != nil {
+		return err
+	}
+	if len(cfg.Portals) == 0 {
+		return fmt.Errorf("%w: add one with 'go-aws-sso portal add <name>'", ErrNoPortalsConfigured)
+	}
+
+	names := SortedPortalNames(cfg)
+	if name == "" {
+		if !interactive {
+			return fmt.Errorf("%w: available portals are [%s]; pass a portal name to 'go-aws-sso portal use <name>'", ErrPortalSelectionRequired, strings.Join(names, ", "))
+		}
+		selected, selectErr := selectPortal(names, prompter)
+		if selectErr != nil {
+			return selectErr
+		}
+		name = selected
+	}
+
+	if err := ValidatePortalName(name); err != nil {
+		return err
+	}
+	if _, ok := cfg.Portals[name]; !ok {
+		return fmt.Errorf("portal %q: %w (available portals: [%s])", name, ErrPortalNotFound, strings.Join(names, ", "))
+	}
+	if err := WriteActivePortal(configPath, name); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "Switched active portal to %q\n", name)
+	return nil
+}
+
+func portalShow(out io.Writer, configPath, name, explicitPortal string) error {
+	cfg, err := loadValidatedConfig(configPath)
+	if err != nil {
+		return err
+	}
+
+	var portal PortalContext
+	if name != "" {
+		if err := ValidatePortalName(name); err != nil {
+			return err
+		}
+		p, ok := cfg.Portals[name]
+		if !ok {
+			return fmt.Errorf("portal %q: %w", name, ErrPortalNotFound)
+		}
+		region := p.Region
+		if region == "" {
+			region = cfg.Region
+		}
+		portal = PortalContext{
+			Name:     name,
+			StartURL: p.StartURL,
+			Region:   region,
+		}
+	} else {
+		portal, err = ResolvePortal(cfg, PortalResolveOptions{
+			ExplicitPortal: explicitPortal,
+			ConfigPath:     configPath,
+			Interactive:    false,
+		})
+		if errors.Is(err, ErrPortalSelectionRequired) {
+			names := SortedPortalNames(cfg)
+			return fmt.Errorf("%w: available portals are [%s]; pass a portal name or --portal <name>", err, strings.Join(names, ", "))
+		}
+		if err != nil {
+			return err
+		}
+	}
+
+	active, err := ReadActivePortal(configPath)
+	if err != nil {
+		return err
+	}
+	isDefault := portal.Name != "" && cfg.DefaultPortal == portal.Name
+	isActive := portal.Name != "" && active == portal.Name
+	cachePath := PortalCacheFileDestination(portal.StartURL, portal.Region, "access-token")
+	authStatus := CacheAuthStatus(portal.StartURL, portal.Region, configPath)
+
+	displayName := portal.Name
+	if displayName == "" {
+		displayName = "(legacy)"
+	}
+
+	fmt.Fprintf(out, "Portal:         %s\n", displayName)
+	fmt.Fprintf(out, "Start URL:      %s\n", portal.StartURL)
+	fmt.Fprintf(out, "Region:         %s\n", portal.Region)
+	fmt.Fprintf(out, "Default:        %t\n", isDefault)
+	fmt.Fprintf(out, "Active:         %t\n", isActive)
+	fmt.Fprintf(out, "Cache path:     %s\n", cachePath)
+	fmt.Fprintf(out, "Authentication: %s\n", authStatus)
+	return nil
+}
+
+func selectExistingPortalName(cfg AppConfig, name string, interactive bool, prompter Prompt, usage string) (string, error) {
+	if name != "" {
+		return name, nil
+	}
+	if !interactive {
+		return "", errors.New(usage)
+	}
+	return selectPortal(SortedPortalNames(cfg), prompter)
+}
+
+func portalEdit(out io.Writer, configPath, name, startURL string, startURLSet bool, region string, regionSet, interactive bool, prompter Prompt) error {
+	cfg, err := loadValidatedConfig(configPath)
+	if err != nil {
+		return err
+	}
+	if len(cfg.Portals) == 0 {
+		return ErrNoPortalsConfigured
+	}
+
+	name, err = selectExistingPortalName(cfg, name, interactive, prompter, "portal name is required (usage: go-aws-sso portal edit <name>)")
+	if err != nil {
+		return err
+	}
+	if err := ValidatePortalName(name); err != nil {
+		return err
+	}
+	existing, ok := cfg.Portals[name]
+	if !ok {
+		return fmt.Errorf("portal %q: %w", name, ErrPortalNotFound)
+	}
+
+	newStartURL := existing.StartURL
+	if startURLSet {
+		newStartURL = startURL
+	} else if interactive {
+		newStartURL = prompter.Prompt("SSO Start URL", existing.StartURL)
+	}
+
+	newRegion := existing.Region
+	if regionSet {
+		newRegion = region
+	} else if interactive {
+		newRegion = promptForRegion(prompter)
+	}
+
+	if err := EditPortal(&cfg, name, newStartURL, newRegion); err != nil {
+		return err
+	}
+	if err := ValidateAppConfig(cfg); err != nil {
+		return err
+	}
+	if err := WriteAppConfig(configPath, cfg); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "Updated portal %q\n", name)
+	return nil
+}
+
+func portalRemove(out io.Writer, configPath, name string) error {
+	if name == "" {
+		return errors.New("portal name is required (usage: go-aws-sso portal remove <name>)")
+	}
+	cfg, err := loadValidatedConfig(configPath)
+	if err != nil {
+		return err
+	}
+
+	removedDefault, err := RemovePortal(&cfg, name)
+	if err != nil {
+		return err
+	}
+	active, err := ReadActivePortal(configPath)
+	if err != nil {
+		return err
+	}
+	if err := WriteAppConfig(configPath, cfg); err != nil {
+		return err
+	}
+	if active == name {
+		if err := ClearActivePortal(configPath); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "Cleared active portal state because %q was removed.\n", name)
+	}
+	if removedDefault {
+		fmt.Fprintf(out, "Cleared default-portal because %q was removed.\n", name)
+	}
+	fmt.Fprintf(out, "Removed portal %q (existing AWS credential profiles were not modified).\n", name)
+	return nil
 }
 
 func readConfigFile(flags []cli.Flag) cli.BeforeFunc {
@@ -203,11 +739,8 @@ func readConfigFile(flags []cli.Flag) cli.BeforeFunc {
 			if strings.Contains(err.Error(), "because it does not exist.") {
 				return nil
 			}
-		}
-		if err != nil {
 			return fmt.Errorf("Unable to create input source: inner error: \n'%v'", err.Error())
 		}
-
 		return altsrc.ApplyInputSourceValues(context, inputSource, flags)
 	}
 }
@@ -233,46 +766,76 @@ func ensureConfigFile(context *cli.Context) error {
 }
 
 func start(oidcClient ssooidciface.SSOOIDCAPI, ssoClient ssoiface.SSOAPI, context *cli.Context, promptSelector Prompt) {
+	portal := PortalContext{
+		Name:     flagString(context, "portal"),
+		StartURL: flagString(context, "start-url"),
+		Region:   flagString(context, "region"),
+	}
+	startForPortal(
+		oidcClient,
+		ssoClient,
+		Time{},
+		portal,
+		flagString(context, "profile"),
+		flagString(context, "config-path"),
+		context.Bool("persist"),
+		context.Bool("headless"),
+		promptSelector,
+	)
+}
 
-	startUrl := context.String("start-url")
-	configPath := context.String("config-path")
-	LoadRuntimeConfig(context.Bool("headless"))
-	clientInformation := ProcessClientInformation(oidcClient, startUrl, configPath)
+func startForPortal(oidcClient ssooidciface.SSOOIDCAPI, ssoClient ssoiface.SSOAPI, timer Timer, portal PortalContext, profile, configPath string, persist, headless bool, promptSelector Prompt) {
+	LoadRuntimeConfig(headless)
+	clientInformation := ProcessClientInformationForPortal(oidcClient, timer, portal.StartURL, portal.Region, configPath)
 
-	accountInfo, awsErr := RetrieveAccountInfo(clientInformation, ssoClient, promptSelector)
+	accountInfo, awsErr := RetrieveAccountInfo(*clientInformation, ssoClient, promptSelector)
 	if awsErr != nil {
 		if awsErr.StatusCode() == 401 { // unauthorized
-			clientInformation, accountInfo = retryWithNewClientCreds(oidcClient, ssoClient, startUrl, configPath, promptSelector)
+			clientInformation, accountInfo = retryWithNewPortalClientCreds(oidcClient, ssoClient, timer, portal, configPath, promptSelector)
 		} else {
 			check(awsErr)
 		}
 	}
-	roleInfo, roleErr := RetrieveRoleInfo(accountInfo, clientInformation, ssoClient, promptSelector)
+	roleInfo, roleErr := RetrieveRoleInfo(accountInfo, *clientInformation, ssoClient, promptSelector)
 	if roleErr != nil {
 		check(roleErr)
 	}
-	SaveUsageInformation(accountInfo, roleInfo, startUrl, configPath)
+	SaveUsageInformationForPortal(portal, configPath, *accountInfo.AccountId, *accountInfo.AccountName, *roleInfo.RoleName)
 
 	rci := &sso.GetRoleCredentialsInput{AccountId: accountInfo.AccountId, RoleName: roleInfo.RoleName, AccessToken: &clientInformation.AccessToken}
 	roleCredentials, err := ssoClient.GetRoleCredentials(rci)
-	check(err)
-
-	if context.Bool("persist") {
-		template := ProcessPersistedCredentialsTemplate(roleCredentials, context.String("region"))
-		WriteAWSCredentialsFile(&template, context.String("profile"))
-		zap.S().Infof("Credentials expire at: %s\n", time.Unix(*roleCredentials.RoleCredentials.Expiration/1000, 0))
-	} else {
-		template := ProcessCredentialProcessTemplateWithConfigPath(*accountInfo.AccountId, *roleInfo.RoleName, context.String("region"), context.String("profile"), context.String("config-path"))
-		WriteAWSCredentialsFile(&template, context.String("profile"))
+	if err != nil {
+		var reqErr awserr.RequestFailure
+		if errors.As(err, &reqErr) && reqErr.StatusCode() == 401 { // unauthorized
+			if rmErr := RemovePortalTokenCache(portal.StartURL, portal.Region, configPath); rmErr != nil {
+				check(rmErr)
+			}
+			clientInformation = ProcessClientInformationForPortal(oidcClient, timer, portal.StartURL, portal.Region, configPath)
+			rci.AccessToken = &clientInformation.AccessToken
+			roleCredentials, err = ssoClient.GetRoleCredentials(rci)
+		}
+		check(err)
 	}
 
+	if persist {
+		template := ProcessPersistedCredentialsTemplate(roleCredentials, portal.Region)
+		WriteAWSCredentialsFile(&template, profile)
+		zap.S().Infof("Credentials expire at: %s\n", time.Unix(*roleCredentials.RoleCredentials.Expiration/1000, 0))
+	} else {
+		command := ProcessCredentialProcessTemplateWithPortal(profile, *roleInfo.RoleName, *accountInfo.AccountId, configPath, portal.Name, portal.StartURL, portal.Region, true)
+		template := CredentialsFileTemplate{
+			CredentialProcess: command,
+			Region:            portal.Region,
+		}
+		WriteAWSCredentialsFile(&template, profile)
+	}
 }
 
-func retryWithNewClientCreds(oidcClient ssooidciface.SSOOIDCAPI, ssoClient ssoiface.SSOAPI, startUrl string, configPath string, promptSelector Prompt) (ClientInformation, *sso.AccountInfo) {
-	err := os.Remove(ClientInfoFileDestination(startUrl, configPath, ""))
+func retryWithNewPortalClientCreds(oidcClient ssooidciface.SSOOIDCAPI, ssoClient ssoiface.SSOAPI, timer Timer, portal PortalContext, configPath string, promptSelector Prompt) (*ClientInformation, *sso.AccountInfo) {
+	err := RemovePortalTokenCache(portal.StartURL, portal.Region, configPath)
 	check(err)
-	clientInformation := ProcessClientInformation(oidcClient, startUrl, configPath)
-	accountInfo, awsErr := RetrieveAccountInfo(clientInformation, ssoClient, promptSelector)
+	clientInformation := ProcessClientInformationForPortal(oidcClient, timer, portal.StartURL, portal.Region, configPath)
+	accountInfo, awsErr := RetrieveAccountInfo(*clientInformation, ssoClient, promptSelector)
 	check(awsErr)
 	return clientInformation, accountInfo
 }
@@ -298,19 +861,32 @@ func checkMandatoryFlags(context *cli.Context) {
 }
 
 func applyForceFlag(context *cli.Context) {
-	if context.Bool("force") {
-		err := os.Remove(ClientInfoFileDestination(context.String("start-url"), context.String("config-path"), ""))
-		if err != nil {
-			zap.S().Infof("Nothing to do, no temporary access token found")
-		} else {
-			zap.S().Infof("Removed temporary access token")
+	portal := PortalContext{
+		Name:     flagString(context, "portal"),
+		StartURL: flagString(context, "start-url"),
+		Region:   flagString(context, "region"),
+	}
+	applyForceFlagForPortal(context.Bool("force"), portal, flagString(context, "config-path"))
+}
+
+func applyForceFlagForPortal(force bool, portal PortalContext, configPath string) {
+	if !force {
+		return
+	}
+	if err := RemovePortalTokenCache(portal.StartURL, portal.Region, configPath); err != nil {
+		zap.S().Warnf("Failed to remove temporary access token: %v", err)
+	} else {
+		display := portal.Name
+		if display == "" {
+			display = portal.StartURL
 		}
-		err = os.Remove(os.TempDir() + "/go-aws-sso.lock")
-		if err != nil {
-			zap.S().Debugf("Nothing to do, no temporary lock file found")
-		} else {
-			zap.S().Infof("Removed temporary lock file")
-		}
+		zap.S().Infof("Removed temporary access token for portal %s", display)
+	}
+	lockPath := filepath.Join(os.TempDir(), fmt.Sprintf("go-aws-sso-%s.lock", PortalCacheKey(portal.StartURL, portal.Region)))
+	if err := os.Remove(lockPath); err != nil {
+		zap.S().Debugf("Nothing to do, no temporary lock file found")
+	} else {
+		zap.S().Infof("Removed temporary lock file")
 	}
 }
 

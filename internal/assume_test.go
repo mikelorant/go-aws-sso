@@ -6,6 +6,8 @@ import (
 	"flag"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -286,5 +288,103 @@ func TestAssumeDirectly_DoesNotPrintCredentialsToTerminal(t *testing.T) {
 	content, _ := os.ReadFile(CredentialsFilePath)
 	if !bytes.Contains(content, []byte("credential_process")) {
 		t.Errorf("expected credential_process profile to be written, got: %q", string(content))
+	}
+}
+
+func TestAssumeDirectlyForPortal_PinsIdentityInCredentialProcess(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("TMPDIR", t.TempDir())
+
+	oldCredsPath := CredentialsFilePath
+	CredentialsFilePath = filepath.Join(t.TempDir(), "credentials")
+	defer func() { CredentialsFilePath = oldCredsPath }()
+
+	oldIsTerminal := stdoutIsTerminal
+	stdoutIsTerminal = func() bool { return false }
+	defer func() { stdoutIsTerminal = oldIsTerminal }()
+
+	expirationUnixMs := time.Now().Add(2 * time.Hour).UnixMilli()
+	dummy := "dummy_portal"
+	accessToken := "AccessToken"
+	expires := int64(0)
+
+	portal := PortalContext{
+		Name:     "nine",
+		StartURL: "https://nine.awsapps.com/start",
+		Region:   "ap-southeast-2",
+	}
+
+	// Pre-populate portal-isolated cache to avoid opening a browser.
+	WriteStructToFile(ClientInformation{
+		StartUrl:             portal.StartURL,
+		Region:               portal.Region,
+		AccessToken:          accessToken,
+		AccessTokenExpiresAt: time.Now().Add(time.Hour),
+	}, PortalCacheFileDestination(portal.StartURL, portal.Region, "access-token"))
+
+	ssoClient := mockSSOClient{
+		GetRoleCredentialsOutput: sso.GetRoleCredentialsOutput{RoleCredentials: &sso.RoleCredentials{
+			AccessKeyId:     &dummy,
+			Expiration:      &expirationUnixMs,
+			SecretAccessKey: &dummy,
+			SessionToken:    &dummy,
+		}},
+	}
+	oidcClient := mockSSOOIDCClient{
+		CreateTokenOutput: ssooidc.CreateTokenOutput{AccessToken: &accessToken},
+		RegisterClientOutput: ssooidc.RegisterClientOutput{
+			ClientId:              &dummy,
+			ClientSecret:          &dummy,
+			ClientSecretExpiresAt: &expires,
+		},
+		StartDeviceAuthorizationOutput: ssooidc.StartDeviceAuthorizationOutput{
+			DeviceCode:              &dummy,
+			VerificationUriComplete: &dummy,
+		},
+	}
+
+	configPath := filepath.Join(t.TempDir(), "config.yml")
+	oldStdout := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("creating pipe: %v", err)
+	}
+	os.Stdout = w
+
+	AssumeDirectlyForPortal(oidcClient, ssoClient, Time{}, portal, "036646201283", "read-only", "nine-dev", configPath, false, true)
+
+	_ = w.Close()
+	os.Stdout = oldStdout
+
+	var buf bytes.Buffer
+	if _, err := io.Copy(&buf, r); err != nil {
+		t.Fatalf("reading stdout: %v", err)
+	}
+
+	var creds CredentialProcessOutput
+	if err := json.Unmarshal(buf.Bytes(), &creds); err != nil {
+		t.Fatalf("expected valid JSON on stdout, got %q: %v", buf.String(), err)
+	}
+	if creds.Version != 1 || creds.AccessKeyId != dummy {
+		t.Fatalf("unexpected credentials JSON: %+v", creds)
+	}
+
+	content, err := os.ReadFile(CredentialsFilePath)
+	if err != nil {
+		t.Fatalf("reading credentials file: %v", err)
+	}
+	got := string(content)
+	for _, want := range []string{
+		"--portal nine",
+		"--start-url https://nine.awsapps.com/start",
+		"--region ap-southeast-2",
+		"--config-path " + configPath,
+		"assume -q -a 036646201283 -n read-only -p nine-dev",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("expected credentials file to contain %q, got:\n%s", want, got)
+		}
 	}
 }

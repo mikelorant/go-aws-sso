@@ -1,15 +1,20 @@
 package main
 
 import (
+	"bytes"
+	"errors"
 	"flag"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/aws/awserr"
 	"github.com/aws/aws-sdk-go/service/sso"
 	"github.com/aws/aws-sdk-go/service/sso/ssoiface"
 	"github.com/aws/aws-sdk-go/service/ssooidc"
@@ -143,7 +148,7 @@ func TestMissingConfigPath(t *testing.T) {
 				t.Fatal(err)
 			}
 			config := ReadConfig(configPath)
-			if *config != tt.want {
+			if !reflect.DeepEqual(*config, tt.want) {
 				t.Errorf("got: %+v, want: %+v", *config, tt.want)
 			}
 		})
@@ -191,24 +196,49 @@ func TestForceRemovesOnlySelectedPortalToken(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("TMPDIR", t.TempDir())
 	configPath := filepath.Join(t.TempDir(), "portal.yaml")
+	const region = "eu-central-1"
 	for _, portal := range []string{"portal-a", "portal-b"} {
+		WriteStructToFile(ClientInformation{StartUrl: portal, Region: region}, PortalCacheFileDestination(portal, region, "access-token"))
 		WriteStructToFile(ClientInformation{StartUrl: portal}, ClientInfoFileDestination(portal, configPath, ""))
 	}
-	legacyPath := ClientInfoFileDestination("portal-b", "", "")
-	WriteStructToFile(ClientInformation{StartUrl: "portal-b"}, legacyPath)
+	matchingLegacyPath := ClientInfoFileDestination("portal-b", "", "")
+	WriteStructToFile(ClientInformation{StartUrl: "portal-b"}, matchingLegacyPath)
+	lockPath := filepath.Join(os.TempDir(), "go-aws-sso-"+PortalCacheKey("portal-b", region)+".lock")
+	if err := os.WriteFile(lockPath, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	otherLockPath := filepath.Join(os.TempDir(), "go-aws-sso-"+PortalCacheKey("portal-a", region)+".lock")
+	if err := os.WriteFile(otherLockPath, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
 	flags := flag.NewFlagSet("force", flag.ContinueOnError)
 	flags.Bool("force", true, "")
 	flags.String("start-url", "portal-b", "")
+	flags.String("region", region, "")
 	flags.String("config-path", configPath, "")
 	applyForceFlag(cli.NewContext(cli.NewApp(), flags, nil))
+
+	if _, err := os.Stat(PortalCacheFileDestination("portal-b", region, "access-token")); !os.IsNotExist(err) {
+		t.Fatalf("portal B isolated token was not removed: %v", err)
+	}
 	if _, err := os.Stat(ClientInfoFileDestination("portal-b", configPath, "")); !os.IsNotExist(err) {
-		t.Fatalf("portal B token was not removed: %v", err)
+		t.Fatalf("portal B legacy token was not removed: %v", err)
+	}
+	if _, err := os.Stat(matchingLegacyPath); !os.IsNotExist(err) {
+		t.Fatalf("portal B matching default legacy token was not removed: %v", err)
+	}
+	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+		t.Fatalf("portal B lock file was not removed: %v", err)
+	}
+	if _, err := ReadClientInformation(PortalCacheFileDestination("portal-a", region, "access-token")); err != nil {
+		t.Fatalf("forcing portal B removed portal A isolated token: %v", err)
 	}
 	if _, err := ReadClientInformation(ClientInfoFileDestination("portal-a", configPath, "")); err != nil {
-		t.Fatalf("forcing portal B removed portal A token: %v", err)
+		t.Fatalf("forcing portal B removed portal A legacy token: %v", err)
 	}
-	if _, err := ReadClientInformation(legacyPath); err != nil {
-		t.Fatalf("forcing a custom config removed the default token: %v", err)
+	if _, err := os.Stat(otherLockPath); err != nil {
+		t.Fatalf("forcing portal B removed portal A lock file: %v", err)
 	}
 }
 
@@ -304,6 +334,8 @@ func (m mockSSOOIDCClient) RegisterClient(*ssooidc.RegisterClientInput) (*ssooid
 
 type mockSSOClient struct {
 	ReceivedInput *sso.GetRoleCredentialsInput
+	ErrOnce       error
+	Calls         *int
 	ssoiface.SSOAPI
 	GetRoleCredentialsOutput sso.GetRoleCredentialsOutput
 	ListAccountRolesOutput   sso.ListAccountRolesOutput
@@ -319,8 +351,14 @@ func (m mockSSOClient) ListAccounts(_ *sso.ListAccountsInput) (*sso.ListAccounts
 }
 
 func (m mockSSOClient) GetRoleCredentials(input *sso.GetRoleCredentialsInput) (*sso.GetRoleCredentialsOutput, error) {
+	if m.Calls != nil {
+		*m.Calls++
+	}
 	if m.ReceivedInput != nil {
 		*m.ReceivedInput = *input
+	}
+	if m.ErrOnce != nil && m.Calls != nil && *m.Calls == 1 {
+		return nil, m.ErrOnce
 	}
 	return &m.GetRoleCredentialsOutput, nil
 }
@@ -419,7 +457,7 @@ func Test_start(t *testing.T) {
 
 	newContext := cli.NewContext(nil, flagSet, nil)
 
-	selector := mockPromptUISelector{}
+	selector := &mockPromptUISelector{}
 
 	start(oidcClient, ssoClient, newContext, selector)
 
@@ -433,14 +471,18 @@ func Test_start(t *testing.T) {
 }
 
 type mockPromptUISelector struct {
+	selectIndex int
+	promptValue string
+	selectCalls int
 }
 
-func (receiver mockPromptUISelector) Select(_ string, _ []string, _ func(input string, index int) bool) (int, string) {
-	return 0, ""
+func (receiver *mockPromptUISelector) Select(_ string, _ []string, _ func(input string, index int) bool) (int, string) {
+	receiver.selectCalls++
+	return receiver.selectIndex, ""
 }
 
-func (receiver mockPromptUISelector) Prompt(_ string, _ string) string {
-	return ""
+func (receiver *mockPromptUISelector) Prompt(_ string, _ string) string {
+	return receiver.promptValue
 }
 
 func Test_initializeLogger(t *testing.T) {
@@ -559,5 +601,380 @@ func Test_initializeLogger(t *testing.T) {
 				t.Errorf("Got: %v, but wanted: %v", gotLevels, tt.want)
 			}
 		})
+	}
+}
+
+func TestPortalFlagBeforeAndAfterSubcommands(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yml")
+	cfg := AppConfig{
+		Region:        "ap-southeast-2",
+		DefaultPortal: "nine",
+		Portals: map[string]PortalConfig{
+			"nine":          {StartURL: "https://nine.awsapps.com/start"},
+			"streamco":      {StartURL: "https://streamco.awsapps.com/start"},
+			"international": {StartURL: "https://international.awsapps.com/start", Region: "eu-west-1"},
+		},
+	}
+	if err := WriteAppConfig(configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteActivePortal(configPath, "nine"); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name       string
+		args       []string
+		wantName   string
+		wantURL    string
+		wantRegion string
+	}{
+		{
+			name:       "portal before assume",
+			args:       []string{"go-aws-sso", "--config-path", configPath, "--portal", "streamco", "assume", "-a", "123", "-n", "role"},
+			wantName:   "streamco",
+			wantURL:    "https://streamco.awsapps.com/start",
+			wantRegion: "ap-southeast-2",
+		},
+		{
+			name:       "portal after assume",
+			args:       []string{"go-aws-sso", "--config-path", configPath, "assume", "--portal", "international", "-a", "123", "-n", "role"},
+			wantName:   "international",
+			wantURL:    "https://international.awsapps.com/start",
+			wantRegion: "eu-west-1",
+		},
+		{
+			name:       "portal before refresh",
+			args:       []string{"go-aws-sso", "--config-path", configPath, "--portal", "international", "refresh"},
+			wantName:   "international",
+			wantURL:    "https://international.awsapps.com/start",
+			wantRegion: "eu-west-1",
+		},
+		{
+			name:       "portal after refresh",
+			args:       []string{"go-aws-sso", "--config-path", configPath, "refresh", "--portal", "streamco"},
+			wantName:   "streamco",
+			wantURL:    "https://streamco.awsapps.com/start",
+			wantRegion: "ap-southeast-2",
+		},
+		{
+			name:       "explicit region override wins over portal region",
+			args:       []string{"go-aws-sso", "--config-path", configPath, "--portal", "international", "--region", "us-west-2", "assume"},
+			wantName:   "international",
+			wantURL:    "https://international.awsapps.com/start",
+			wantRegion: "us-west-2",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			app := buildApp()
+			var got PortalContext
+			for _, cmd := range app.Commands {
+				if cmd.Name == "assume" || cmd.Name == "refresh" {
+					cmd.Action = func(c *cli.Context) error {
+						var err error
+						got, err = resolvePortalForCommand(c, false)
+						return err
+					}
+				}
+			}
+			if err := app.Run(tt.args); err != nil {
+				t.Fatalf("app.Run failed: %v", err)
+			}
+			if got.Name != tt.wantName || got.StartURL != tt.wantURL || got.Region != tt.wantRegion {
+				t.Errorf("resolved portal = %+v, want {Name:%s StartURL:%s Region:%s}", got, tt.wantName, tt.wantURL, tt.wantRegion)
+			}
+			// One-off --portal override must not alter persisted active portal.
+			active, err := ReadActivePortal(configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if active != "nine" {
+				t.Errorf("active portal mutated to %q, want %q", active, "nine")
+			}
+		})
+	}
+}
+
+func TestResolvePortalForCommand_SelectionRequired(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yml")
+	cfg := AppConfig{
+		Region: "ap-southeast-2",
+		Portals: map[string]PortalConfig{
+			"alpha": {StartURL: "https://alpha.awsapps.com/start"},
+			"beta":  {StartURL: "https://beta.awsapps.com/start"},
+		},
+	}
+	if err := WriteAppConfig(configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	flags := flag.NewFlagSet("test", flag.ContinueOnError)
+	flags.String("config-path", configPath, "")
+	ctx := cli.NewContext(nil, flags, nil)
+
+	// Non-interactive returns descriptive error naming available portals.
+	_, err := resolvePortalForCommandWithPrompter(ctx, false, &mockPromptUISelector{})
+	if !errors.Is(err, ErrPortalSelectionRequired) {
+		t.Fatalf("expected ErrPortalSelectionRequired, got %v", err)
+	}
+	for _, want := range []string{"alpha", "beta", "--portal", "portal use"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("expected error %q to contain %q", err.Error(), want)
+		}
+	}
+
+	// Interactive prompts and returns selected portal without persisting .active-portal.
+	selector := &mockPromptUISelector{selectIndex: 1}
+	portal, err := resolvePortalForCommandWithPrompter(ctx, true, selector)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if selector.selectCalls != 1 {
+		t.Errorf("expected 1 prompt call, got %d", selector.selectCalls)
+	}
+	if portal.Name != "beta" {
+		t.Errorf("selected portal = %q, want %q", portal.Name, "beta")
+	}
+	active, err := ReadActivePortal(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if active != "" {
+		t.Errorf("expected active portal not to be persisted on interactive fallback, got %q", active)
+	}
+}
+
+func TestPortalCommandsLifecycle(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	configPath := filepath.Join(t.TempDir(), "config.yml")
+	credsPath := filepath.Join(t.TempDir(), "credentials")
+	if err := os.WriteFile(credsPath, []byte("[unrelated]\nregion = us-east-1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	oldCreds := CredentialsFilePath
+	CredentialsFilePath = credsPath
+	defer func() { CredentialsFilePath = oldCreds }()
+
+	var out, errOut bytes.Buffer
+	prompter := &mockPromptUISelector{}
+
+	if err := portalAdd(&out, configPath, "nine", "https://nine.awsapps.com/start", "ap-southeast-2", true, false, prompter); err != nil {
+		t.Fatalf("portalAdd nine: %v", err)
+	}
+	if err := portalAdd(&out, configPath, "streamco", "https://streamco.awsapps.com/start", "ap-southeast-2", false, false, prompter); err != nil {
+		t.Fatalf("portalAdd streamco: %v", err)
+	}
+	if err := portalAdd(&out, configPath, "nine", "https://dup.awsapps.com/start", "us-east-1", false, false, prompter); err == nil {
+		t.Fatal("expected duplicate portal add to fail")
+	}
+
+	// Authenticate only nine in cache to verify list reports status without initiating auth.
+	WriteStructToFile(ClientInformation{
+		StartUrl:             "https://nine.awsapps.com/start",
+		Region:               "ap-southeast-2",
+		AccessToken:          "secret-token",
+		AccessTokenExpiresAt: time.Now().Add(time.Hour),
+	}, PortalCacheFileDestination("https://nine.awsapps.com/start", "ap-southeast-2", "access-token"))
+
+	out.Reset()
+	if err := portalList(&out, &errOut, configPath); err != nil {
+		t.Fatalf("portalList: %v", err)
+	}
+	listOut := out.String()
+	for _, want := range []string{"PORTAL", "REGION", "AUTHENTICATION", "* nine", "Authenticated", "streamco", "Not authenticated"} {
+		if !strings.Contains(listOut, want) {
+			t.Errorf("portalList missing %q in:\n%s", want, listOut)
+		}
+	}
+
+	cfgBeforeUse, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := portalUse(&out, configPath, "streamco", false, prompter); err != nil {
+		t.Fatalf("portalUse: %v", err)
+	}
+	cfgAfterUse, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(cfgBeforeUse) != string(cfgAfterUse) {
+		t.Fatal("portalUse must not rewrite YAML configuration")
+	}
+
+	// Interactive portal use with omitted name uses selector.
+	selector := &mockPromptUISelector{selectIndex: 0}
+	out.Reset()
+	if err := portalUse(&out, configPath, "", true, selector); err != nil {
+		t.Fatalf("portalUse interactive: %v", err)
+	}
+	if selector.selectCalls != 1 {
+		t.Errorf("expected portalUse selector to be invoked once, got %d", selector.selectCalls)
+	}
+	active, err := ReadActivePortal(configPath)
+	if err != nil || active != "nine" {
+		t.Fatalf("active portal = %q (err=%v), want nine", active, err)
+	}
+
+	out.Reset()
+	if err := portalShow(&out, configPath, "", ""); err != nil {
+		t.Fatalf("portalShow: %v", err)
+	}
+	showOut := out.String()
+	for _, want := range []string{"Portal:         nine", "Start URL:      https://nine.awsapps.com/start", "Region:         ap-southeast-2", "Default:        true", "Active:         true", "Authentication: Authenticated"} {
+		if !strings.Contains(showOut, want) {
+			t.Errorf("portalShow missing %q in:\n%s", want, showOut)
+		}
+	}
+
+	out.Reset()
+	if err := portalEdit(&out, configPath, "streamco", "", false, "eu-west-1", true, false, prompter); err != nil {
+		t.Fatalf("portalEdit: %v", err)
+	}
+	editedCfg, err := ReadAppConfig(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if editedCfg.Portals["streamco"].Region != "eu-west-1" || editedCfg.Portals["streamco"].StartURL != "https://streamco.awsapps.com/start" {
+		t.Fatalf("unexpected edited portal: %+v", editedCfg.Portals["streamco"])
+	}
+
+	out.Reset()
+	if err := portalRemove(&out, configPath, "nine"); err != nil {
+		t.Fatalf("portalRemove: %v", err)
+	}
+	removeOut := out.String()
+	for _, want := range []string{"Cleared active portal state", "Cleared default-portal", "AWS credential profiles were not modified"} {
+		if !strings.Contains(removeOut, want) {
+			t.Errorf("portalRemove missing %q in:\n%s", want, removeOut)
+		}
+	}
+	activeAfterRemove, err := ReadActivePortal(configPath)
+	if err != nil || activeAfterRemove != "" {
+		t.Fatalf("expected active portal cleared after remove, got %q (err=%v)", activeAfterRemove, err)
+	}
+	credsAfter, err := os.ReadFile(credsPath)
+	if err != nil || !strings.Contains(string(credsAfter), "[unrelated]") {
+		t.Fatalf("portalRemove modified AWS credentials file: %q (err=%v)", string(credsAfter), err)
+	}
+}
+
+func TestStartForPortal_PinsCredentialProcessAndLastUsage(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("TMPDIR", t.TempDir())
+
+	oldCreds := CredentialsFilePath
+	CredentialsFilePath = filepath.Join(t.TempDir(), "credentials")
+	defer func() { CredentialsFilePath = oldCreds }()
+
+	configPath := filepath.Join(t.TempDir(), "config.yml")
+	portal := PortalContext{Name: "nine", StartURL: "https://nine.awsapps.com/start", Region: "ap-southeast-2"}
+	WriteStructToFile(ClientInformation{
+		StartUrl:             portal.StartURL,
+		Region:               portal.Region,
+		AccessToken:          "token-nine",
+		AccessTokenExpiresAt: time.Now().Add(time.Hour),
+	}, PortalCacheFileDestination(portal.StartURL, portal.Region, "access-token"))
+
+	exp := time.Now().Add(time.Hour).UnixMilli()
+	ssoClient := mockSSOClient{
+		GetRoleCredentialsOutput: sso.GetRoleCredentialsOutput{RoleCredentials: &sso.RoleCredentials{
+			AccessKeyId: aws.String("AKIA"), SecretAccessKey: aws.String("SECRET"),
+			SessionToken: aws.String("SESSION"), Expiration: &exp,
+		}},
+		ListAccountsOutput: sso.ListAccountsOutput{AccountList: []*sso.AccountInfo{
+			{AccountId: aws.String("036646201283"), AccountName: aws.String("Nine Prod")},
+		}},
+		ListAccountRolesOutput: sso.ListAccountRolesOutput{RoleList: []*sso.RoleInfo{
+			{AccountId: aws.String("036646201283"), RoleName: aws.String("read-only")},
+		}},
+	}
+
+	startForPortal(nil, ssoClient, Time{}, portal, "nine-ro", configPath, false, true, &mockPromptUISelector{})
+
+	creds, err := os.ReadFile(CredentialsFilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"--portal nine", "--start-url https://nine.awsapps.com/start", "--region ap-southeast-2", "assume -q -a 036646201283 -n read-only -p nine-ro"} {
+		if !strings.Contains(string(creds), want) {
+			t.Errorf("credentials missing %q:\n%s", want, string(creds))
+		}
+	}
+
+	lastUsagePath := PortalCacheFileDestination(portal.StartURL, portal.Region, "last-usage")
+	if _, err := os.Stat(lastUsagePath); err != nil {
+		t.Fatalf("expected portal-scoped last-usage at %s: %v", lastUsagePath, err)
+	}
+}
+
+func TestRefreshForPortal_RetriesOn401AndIsolatesOtherPortals(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("TMPDIR", t.TempDir())
+
+	oldCreds := CredentialsFilePath
+	CredentialsFilePath = filepath.Join(t.TempDir(), "credentials")
+	defer func() { CredentialsFilePath = oldCreds }()
+
+	configPath := filepath.Join(t.TempDir(), "config.yml")
+	portalA := PortalContext{Name: "a", StartURL: "https://a.awsapps.com/start", Region: "ap-southeast-2"}
+	portalB := PortalContext{Name: "b", StartURL: "https://b.awsapps.com/start", Region: "eu-west-1"}
+
+	WriteStructToFile(ClientInformation{
+		StartUrl: portalA.StartURL, Region: portalA.Region, AccessToken: "stale-token-a",
+		AccessTokenExpiresAt: time.Now().Add(time.Hour),
+	}, PortalCacheFileDestination(portalA.StartURL, portalA.Region, "access-token"))
+	WriteStructToFile(ClientInformation{
+		StartUrl: portalB.StartURL, Region: portalB.Region, AccessToken: "valid-token-b",
+		AccessTokenExpiresAt: time.Now().Add(time.Hour),
+	}, PortalCacheFileDestination(portalB.StartURL, portalB.Region, "access-token"))
+	SaveUsageInformationForPortal(portalA, configPath, "111111111111", "Account A", "RoleA")
+
+	calls := 0
+	req := &sso.GetRoleCredentialsInput{}
+	exp := time.Now().Add(time.Hour).UnixMilli()
+	ssoClient := mockSSOClient{
+		Calls:         &calls,
+		ReceivedInput: req,
+		ErrOnce:       awserr.NewRequestFailure(awserr.New("UnauthorizedException", "expired", nil), 401, "req-1"),
+		GetRoleCredentialsOutput: sso.GetRoleCredentialsOutput{RoleCredentials: &sso.RoleCredentials{
+			AccessKeyId: aws.String("AKIA-NEW"), SecretAccessKey: aws.String("SECRET"),
+			SessionToken: aws.String("SESSION"), Expiration: &exp,
+		}},
+	}
+	expires := int64(0)
+	oidcClient := mockSSOOIDCClient{
+		CreateTokenOutput: ssooidc.CreateTokenOutput{AccessToken: aws.String("fresh-token-a")},
+		RegisterClientOutput: ssooidc.RegisterClientOutput{
+			ClientId: aws.String("cid"), ClientSecret: aws.String("csec"), ClientSecretExpiresAt: &expires,
+		},
+		StartDeviceAuthorizationOutput: ssooidc.StartDeviceAuthorizationOutput{
+			DeviceCode: aws.String("dcode"), VerificationUriComplete: aws.String("https://verify"),
+		},
+	}
+
+	LoadRuntimeConfig(true)
+	RefreshCredentialsForPortal(oidcClient, ssoClient, Time{}, portalA, "profile-a", configPath, true, &mockPromptUISelector{})
+
+	if calls != 2 {
+		t.Fatalf("expected 2 GetRoleCredentials calls (401 retry), got %d", calls)
+	}
+	if aws.StringValue(req.AccessToken) != "fresh-token-a" {
+		t.Errorf("retry used token %q, want fresh-token-a", aws.StringValue(req.AccessToken))
+	}
+	// Portal B's token must remain untouched.
+	infoB, err := ReadClientInformation(PortalCacheFileDestination(portalB.StartURL, portalB.Region, "access-token"))
+	if err != nil || infoB.AccessToken != "valid-token-b" {
+		t.Fatalf("portal B cache was affected: %+v (err=%v)", infoB, err)
 	}
 }

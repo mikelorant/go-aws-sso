@@ -16,48 +16,76 @@ import (
 // AssumeDirectly
 // Directly assumes into a certain account and role, bypassing the prompt and interactive selection.
 func AssumeDirectly(oidcClient ssooidciface.SSOOIDCAPI, ssoClient ssoiface.SSOAPI, context *cli.Context) {
-	startUrl := context.String("start-url")
 	LoadRuntimeConfig(context.Bool("headless"))
-	accountId := context.String("account-id")
-	roleName := context.String("role-name")
-	clientInformation := ProcessClientInformation(oidcClient, startUrl, context.String("config-path"))
+	portal := PortalContext{
+		Name:     context.String("portal"),
+		StartURL: context.String("start-url"),
+		Region:   context.String("region"),
+	}
+	AssumeDirectlyForPortal(
+		oidcClient,
+		ssoClient,
+		Time{},
+		portal,
+		context.String("account-id"),
+		context.String("role-name"),
+		context.String("profile"),
+		context.String("config-path"),
+		context.Bool("persist"),
+		context.Bool("quiet"),
+	)
+}
+
+// AssumeDirectlyForPortal directly assumes into the given account and role for the resolved portal.
+// In credential_process mode, portal identity (--start-url and --region) is always pinned so later
+// portal renames or configuration edits cannot silently redirect credential renewal.
+func AssumeDirectlyForPortal(oidcClient ssooidciface.SSOOIDCAPI, ssoClient ssoiface.SSOAPI, timer Timer, portal PortalContext, accountId, roleName, profile, configPath string, persist, quiet bool) {
+	clientInformation := ProcessClientInformationForPortal(oidcClient, timer, portal.StartURL, portal.Region, configPath)
 	rci := &sso.GetRoleCredentialsInput{AccountId: &accountId, RoleName: &roleName, AccessToken: &clientInformation.AccessToken}
 	roleCredentials, err := ssoClient.GetRoleCredentials(rci)
 	check(err)
 
-	if context.Bool("persist") {
-		template := ProcessPersistedCredentialsTemplate(roleCredentials, context.String("region"))
-		WriteAWSCredentialsFile(&template, context.String("profile"))
+	if persist {
+		template := ProcessPersistedCredentialsTemplate(roleCredentials, portal.Region)
+		WriteAWSCredentialsFile(&template, profile)
 
-		zap.S().Infof("Successful retrieved credentials for account: %s", accountId)
-		zap.S().Infof("Assumed role: %s", roleName)
-		zap.S().Infof("Credentials expire at: %s\n", time.Unix(*roleCredentials.RoleCredentials.Expiration/1000, 0))
-	} else {
-		template := ProcessCredentialProcessTemplateWithConfigPath(accountId, roleName, context.String("region"), context.String("profile"), context.String("config-path"))
-		WriteAWSCredentialsFile(&template, context.String("profile"))
-
-		// The credential_process output is meant for the AWS SDK/CLI, which reads it from a pipe.
-		// Don't dump raw credentials when a user runs the command in a terminal.
-		if stdoutIsTerminal() {
+		if !quiet {
 			zap.S().Infof("Successful retrieved credentials for account: %s", accountId)
 			zap.S().Infof("Assumed role: %s", roleName)
-			zap.S().Infof("Configured credential_process for profile: %s", context.String("profile"))
-			return
+			zap.S().Infof("Credentials expire at: %s\n", time.Unix(*roleCredentials.RoleCredentials.Expiration/1000, 0))
 		}
-
-		creds := CredentialProcessOutput{
-			Version:         1,
-			AccessKeyId:     *roleCredentials.RoleCredentials.AccessKeyId,
-			Expiration:      time.Unix(*roleCredentials.RoleCredentials.Expiration/1000, 0).Format(time.RFC3339),
-			SecretAccessKey: *roleCredentials.RoleCredentials.SecretAccessKey,
-			SessionToken:    *roleCredentials.RoleCredentials.SessionToken,
-		}
-		bytes, err := json.Marshal(creds)
-		check(err)
-		_, err = os.Stdout.Write(bytes)
-		check(err)
+		return
 	}
 
+	command := ProcessCredentialProcessTemplateWithPortal(profile, roleName, accountId, configPath, portal.Name, portal.StartURL, portal.Region, true)
+	template := CredentialsFileTemplate{
+		CredentialProcess: command,
+		Region:            portal.Region,
+	}
+	WriteAWSCredentialsFile(&template, profile)
+
+	// The credential_process output is meant for the AWS SDK/CLI, which reads it from a pipe.
+	// Don't dump raw credentials when a user runs the command in a terminal.
+	if stdoutIsTerminal() {
+		if !quiet {
+			zap.S().Infof("Successful retrieved credentials for account: %s", accountId)
+			zap.S().Infof("Assumed role: %s", roleName)
+			zap.S().Infof("Configured credential_process for profile: %s", profile)
+		}
+		return
+	}
+
+	creds := CredentialProcessOutput{
+		Version:         1,
+		AccessKeyId:     *roleCredentials.RoleCredentials.AccessKeyId,
+		Expiration:      time.Unix(*roleCredentials.RoleCredentials.Expiration/1000, 0).Format(time.RFC3339),
+		SecretAccessKey: *roleCredentials.RoleCredentials.SecretAccessKey,
+		SessionToken:    *roleCredentials.RoleCredentials.SessionToken,
+	}
+	bytes, err := json.Marshal(creds)
+	check(err)
+	_, err = os.Stdout.Write(bytes)
+	check(err)
 }
 
 // stdoutIsTerminal reports whether stdout is attached to a terminal rather than a pipe or file.
