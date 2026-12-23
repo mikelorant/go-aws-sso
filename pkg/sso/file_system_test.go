@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -87,6 +89,26 @@ func TestWriteClientInfoToFile(t *testing.T) {
 			if !reflect.DeepEqual(got, want) {
 				t.Errorf("File content is not equal. Got: %q, want: %q", got, want)
 			}
+
+			if runtime.GOOS != "windows" {
+				info, err := os.Stat(tt.args.dest)
+				if err != nil {
+					t.Fatalf("stat failed: %v", err)
+				}
+				if perm := info.Mode().Perm(); perm != 0600 {
+					t.Errorf("file mode = %o, want 0600", perm)
+				}
+			}
+
+			entries, err := os.ReadDir(filepath.Dir(tt.args.dest))
+			if err != nil {
+				t.Fatalf("readdir failed: %v", err)
+			}
+			for _, e := range entries {
+				if strings.HasSuffix(e.Name(), ".tmp") {
+					t.Errorf("leftover temp file after atomic write: %s", e.Name())
+				}
+			}
 		})
 	}
 }
@@ -136,6 +158,131 @@ func TestWriteAWSCredentialsFile(t *testing.T) {
 
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("got: %q, want: %q", got, want)
+		}
+
+		if runtime.GOOS != "windows" {
+			info, err := os.Stat(CredentialsFilePath)
+			if err != nil {
+				t.Fatalf("stat credentials file failed: %v", err)
+			}
+			if perm := info.Mode().Perm(); perm != 0600 {
+				t.Errorf("credentials file mode = %o, want 0600", perm)
+			}
+		}
+	})
+}
+
+func TestWriteAWSCredentialsFileCreatesWith0600(t *testing.T) {
+	origPath := CredentialsFilePath
+	t.Cleanup(func() { CredentialsFilePath = origPath })
+
+	CredentialsFilePath = filepath.Join(t.TempDir(), ".aws", "credentials")
+	WriteAWSCredentialsFile(&CredentialsFileTemplate{
+		AwsAccessKeyId:     "AKIA",
+		AwsSecretAccessKey: "SECRET",
+		Region:             "ap-southeast-2",
+	}, "portal-a")
+
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(CredentialsFilePath)
+		if err != nil {
+			t.Fatalf("stat credentials file failed: %v", err)
+		}
+		if perm := info.Mode().Perm(); perm != 0600 {
+			t.Errorf("credentials file mode = %o, want 0600", perm)
+		}
+	}
+}
+
+func TestProcessCredentialProcessTemplateWithPortal(t *testing.T) {
+	testCases := []struct {
+		name        string
+		exeName     string
+		profile     string
+		roleName    string
+		accountId   string
+		configPath  string
+		portalName  string
+		startURL    string
+		region      string
+		pinIdentity bool
+		wantUnix    string
+		wantWindows string
+	}{
+		{
+			name:        "portal without pinning",
+			exeName:     "/opt/homebrew/bin/go-aws-sso",
+			profile:     "default",
+			roleName:    "read-only",
+			accountId:   "036646201283",
+			portalName:  "nine",
+			startURL:    "https://nine.awsapps.com/start",
+			region:      "ap-southeast-2",
+			pinIdentity: false,
+			wantUnix:    "/opt/homebrew/bin/go-aws-sso --portal nine assume -q -a 036646201283 -n read-only -p default",
+			wantWindows: "/opt/homebrew/bin/go-aws-sso --portal nine assume -q -a 036646201283 -n read-only -p default",
+		},
+		{
+			name:        "portal pinned with config path and spaces",
+			exeName:     "/Applications/go aws sso/go-aws-sso",
+			profile:     "my profile",
+			roleName:    "Admin Role",
+			accountId:   "123456789012",
+			configPath:  "/some dir/portals.yaml",
+			portalName:  "nine corp",
+			startURL:    "https://nine.awsapps.com/start",
+			region:      "ap-southeast-2",
+			pinIdentity: true,
+			wantUnix:    `'/Applications/go aws sso/go-aws-sso' --config-path '/some dir/portals.yaml' --portal 'nine corp' --start-url https://nine.awsapps.com/start --region ap-southeast-2 assume -q -a 123456789012 -n 'Admin Role' -p 'my profile'`,
+			wantWindows: `"/Applications/go aws sso/go-aws-sso" --config-path "/some dir/portals.yaml" --portal "nine corp" --start-url https://nine.awsapps.com/start --region ap-southeast-2 assume -q -a 123456789012 -n "Admin Role" -p "my profile"`,
+		},
+		{
+			name:        "empty portal always pins identity",
+			exeName:     "/usr/local/bin/go-aws-sso",
+			profile:     "default",
+			roleName:    "dev",
+			accountId:   "111122223333",
+			startURL:    "https://legacy.awsapps.com/start",
+			region:      "eu-central-1",
+			pinIdentity: false,
+			wantUnix:    "/usr/local/bin/go-aws-sso --start-url https://legacy.awsapps.com/start --region eu-central-1 assume -q -a 111122223333 -n dev -p default",
+			wantWindows: "/usr/local/bin/go-aws-sso --start-url https://legacy.awsapps.com/start --region eu-central-1 assume -q -a 111122223333 -n dev -p default",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := formatCredentialProcessCommand(
+				tc.exeName, tc.profile, tc.roleName, tc.accountId,
+				tc.configPath, tc.portalName, tc.startURL, tc.region, tc.pinIdentity,
+			)
+			want := tc.wantUnix
+			if runtime.GOOS == "windows" {
+				want = tc.wantWindows
+			}
+			if got != want {
+				t.Errorf("got:  %s\nwant: %s", got, want)
+			}
+		})
+	}
+
+	t.Run("public wrapper preserves absolute executable path", func(t *testing.T) {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := ProcessCredentialProcessTemplateWithPortal(
+			"default", "read-only", "036646201283", "", "nine",
+			"https://nine.awsapps.com/start", "ap-southeast-2", true,
+		)
+		if !filepath.IsAbs(exe) {
+			t.Fatalf("expected absolute executable path, got %q", exe)
+		}
+		if !strings.Contains(got, exe) || !strings.Contains(got, "--portal nine") ||
+			!strings.Contains(got, "--start-url https://nine.awsapps.com/start") ||
+			!strings.Contains(got, "--region ap-southeast-2") ||
+			!strings.HasSuffix(got, "assume -q -a 036646201283 -n read-only -p default") {
+			t.Errorf("unexpected credential_process: %s", got)
 		}
 	})
 }

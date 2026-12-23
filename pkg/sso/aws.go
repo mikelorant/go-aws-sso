@@ -1,12 +1,15 @@
 package sso
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -27,6 +30,21 @@ const grantType = "urn:ietf:params:oauth:grant-type:device_code"
 const clientType = "public"
 const clientName = "go-aws-sso"
 const lockedAuthFlowMsg = "There is already an authorization flow running. If you think that is wrong, try using --force"
+const authLockStaleAfter = time.Minute
+const tokenSafetyBuffer = 5 * time.Minute
+const defaultTokenDuration = 8 * time.Hour
+
+// CacheStatus classifies the outcome of reading a cached SSO authentication file.
+type CacheStatus string
+
+const (
+	CacheStatusValid            CacheStatus = "valid"
+	CacheStatusMissing          CacheStatus = "missing"
+	CacheStatusUnreadable       CacheStatus = "unreadable"
+	CacheStatusInvalid          CacheStatus = "invalid"
+	CacheStatusIdentityMismatch CacheStatus = "identity-mismatch"
+	CacheStatusExpired          CacheStatus = "expired"
+)
 
 var AwsRegions = []string{
 	"us-east-2",
@@ -65,6 +83,7 @@ type ClientInformation struct {
 	DeviceCode              string
 	VerificationUriComplete string
 	StartUrl                string
+	Region                  string `json:"region,omitempty"`
 }
 
 type Timer interface {
@@ -90,6 +109,30 @@ func InitClients(region string) (ssooidciface.SSOOIDCAPI, ssoiface.SSOAPI) {
 	return oidcClient, ssoClient
 }
 
+// PortalCacheKey computes a stable SHA-256 hex key over an unambiguous encoding
+// of the portal start URL and region.
+func PortalCacheKey(startURL, region string) string {
+	encoded, err := json.Marshal([]string{strings.TrimSpace(startURL), strings.TrimSpace(region)})
+	if err != nil {
+		// Marshalling a []string cannot fail.
+		panic(err)
+	}
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:])
+}
+
+// PortalCacheFileDestination returns the isolated cache file path for a portal and cache kind.
+func PortalCacheFileDestination(startURL, region, kind string) string {
+	hash := PortalCacheKey(startURL, region)
+	kind = strings.TrimSpace(kind)
+	filename := fmt.Sprintf("go-aws-sso-%s.json", hash)
+	if kind != "" && kind != "access-token" {
+		filename = fmt.Sprintf("go-aws-sso-%s-%s.json", kind, hash)
+	}
+	homeDir, _ := os.UserHomeDir()
+	return filepath.Join(homeDir, ".aws", "sso", "cache", filename)
+}
+
 // ClientInfoFileDestination defaults to access-token and adds the portal hostname for custom configs.
 func ClientInfoFileDestination(startUrl string, configPath string, name string) string {
 	if name == "" {
@@ -106,6 +149,114 @@ func ClientInfoFileDestination(startUrl string, configPath string, name string) 
 	return fmt.Sprintf("%s/.aws/sso/cache/%s.json", homeDir, name)
 }
 
+func legacyCacheCandidates(startURL, configPath string) []string {
+	primaryLegacy := ClientInfoFileDestination(startURL, configPath, "access-token")
+	defaultLegacy := ClientInfoFileDestination(startURL, "", "access-token")
+	if primaryLegacy == defaultLegacy {
+		return []string{primaryLegacy}
+	}
+	return []string{primaryLegacy, defaultLegacy}
+}
+
+// ReadCachedClientInformation reads and validates a cached ClientInformation file
+// against the expected portal identity without initiating authentication.
+func ReadCachedClientInformation(path, expectedStartURL, expectedRegion string) (*ClientInformation, CacheStatus, error) {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, CacheStatusMissing, err
+		}
+		return nil, CacheStatusUnreadable, err
+	}
+
+	var info ClientInformation
+	if err := json.Unmarshal(content, &info); err != nil {
+		return nil, CacheStatusInvalid, err
+	}
+
+	expStart := strings.TrimSpace(expectedStartURL)
+	expRegion := strings.TrimSpace(expectedRegion)
+	gotStart := strings.TrimSpace(info.StartUrl)
+	gotRegion := strings.TrimSpace(info.Region)
+
+	if expStart != "" && gotStart != expStart {
+		return &info, CacheStatusIdentityMismatch, fmt.Errorf("cached start URL %q does not match expected %q", gotStart, expStart)
+	}
+	if expRegion != "" && gotRegion != "" && gotRegion != expRegion {
+		return &info, CacheStatusIdentityMismatch, fmt.Errorf("cached region %q does not match expected %q", gotRegion, expRegion)
+	}
+	if info.isExpired() {
+		return &info, CacheStatusExpired, errors.New("cached access token expired")
+	}
+	return &info, CacheStatusValid, nil
+}
+
+// ReadClientInformationWithFallback checks the portal-isolated cache path first.
+// When missing, it checks legacy cache locations and reuses one only if its identity
+// matches (StartUrl matches and Region is empty or matches) and it is valid.
+func ReadClientInformationWithFallback(startURL, region, configPath string) (*ClientInformation, string, CacheStatus, error) {
+	primaryPath := PortalCacheFileDestination(startURL, region, "access-token")
+	info, status, err := ReadCachedClientInformation(primaryPath, startURL, region)
+	if status != CacheStatusMissing {
+		return info, primaryPath, status, err
+	}
+
+	for _, candidate := range legacyCacheCandidates(startURL, configPath) {
+		if candidate == primaryPath {
+			continue
+		}
+		legacyInfo, legacyStatus, legacyErr := ReadCachedClientInformation(candidate, startURL, region)
+		if legacyStatus == CacheStatusMissing {
+			continue
+		}
+		if legacyStatus == CacheStatusValid && strings.TrimSpace(legacyInfo.StartUrl) != "" {
+			zap.S().Debugf("Reusing legacy authentication cache %s for portal %s (region=%s)", candidate, startURL, region)
+			return legacyInfo, candidate, CacheStatusValid, nil
+		}
+		if legacyErr != nil {
+			zap.S().Debugf("Skipping legacy cache %s for portal %s (region=%s, status=%s): %v", candidate, startURL, region, legacyStatus, legacyErr)
+		}
+	}
+
+	return nil, primaryPath, CacheStatusMissing, err
+}
+
+// CacheAuthStatus returns the portal's cached authentication state without initiating auth.
+func CacheAuthStatus(startURL, region, configPath string) string {
+	_, _, status, _ := ReadClientInformationWithFallback(startURL, region, configPath)
+	switch status {
+	case CacheStatusValid:
+		return "Authenticated"
+	case CacheStatusExpired:
+		return "Expired"
+	default:
+		return "Not authenticated"
+	}
+}
+
+// RemovePortalTokenCache removes only the resolved portal's token cache file(s).
+func RemovePortalTokenCache(startURL, region, configPath string) error {
+	primaryPath := PortalCacheFileDestination(startURL, region, "access-token")
+	if err := os.Remove(primaryPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	trimmedStart := strings.TrimSpace(startURL)
+	for _, candidate := range legacyCacheCandidates(startURL, configPath) {
+		if candidate == primaryPath {
+			continue
+		}
+		info, status, _ := ReadCachedClientInformation(candidate, startURL, region)
+		if info != nil && trimmedStart != "" &&
+			strings.TrimSpace(info.StartUrl) == trimmedStart &&
+			(status == CacheStatusValid || status == CacheStatusExpired) {
+			if err := os.Remove(candidate); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (ati ClientInformation) isExpired() bool {
 	if ati.AccessTokenExpiresAt.Before(time.Now()) {
 		return true
@@ -114,44 +265,112 @@ func (ati ClientInformation) isExpired() bool {
 }
 
 // ProcessClientInformation tries to read available ClientInformation.
-// If no ClientInformation is available, it creates new ones and writes this information to disk
+// If no ClientInformation is available, it creates new ones and writes this information to disk.
 // If the start url is overridden and differs from the previous one, a new Client is registered for the given start url.
-// When the ClientInformation.AccessToken is expired, it starts retrieving a new AccessToken
+// When the ClientInformation.AccessToken is expired, it starts retrieving a new AccessToken.
 func ProcessClientInformation(oidcClient ssooidciface.SSOOIDCAPI, startUrl string, configPath string) ClientInformation {
-	if isAuthorizationFlowLocked() {
-		zap.S().Fatal(lockedAuthFlowMsg)
+	info := ProcessClientInformationForPortal(oidcClient, Time{}, startUrl, "", configPath)
+	if info == nil {
+		return ClientInformation{}
 	}
-
-	clientInformation, err := ReadClientInformation(ClientInfoFileDestination(startUrl, configPath, ""))
-	if err != nil || clientInformation.StartUrl != startUrl {
-		lockAuthorizationFlow()
-		defer unlockAuthorizationFlow()
-		zap.S().Debugf("Encountered error while reading client information: %s", err)
-		var clientInfoPointer *ClientInformation
-		clientInfoPointer = registerClient(oidcClient, startUrl)
-		clientInfoPointer = retrieveToken(oidcClient, Time{}, clientInfoPointer)
-		WriteStructToFile(clientInfoPointer, ClientInfoFileDestination(startUrl, configPath, ""))
-		clientInformation = *clientInfoPointer
-	} else if clientInformation.isExpired() {
-		if isAuthorizationFlowLocked() {
-			zap.S().Fatal(lockedAuthFlowMsg)
-		} else {
-			lockAuthorizationFlow()
-			defer unlockAuthorizationFlow()
-			zap.S().Info("AccessToken expired. Start retrieving a new AccessToken")
-			clientInformation = handleOutdatedAccessToken(clientInformation, oidcClient, startUrl, configPath)
-		}
-	}
-	return clientInformation
+	return *info
 }
 
-func handleOutdatedAccessToken(clientInformation ClientInformation, oidcClient ssooidciface.SSOOIDCAPI, startUrl string, configPath string) ClientInformation {
-	registerClientOutput := ssooidc.RegisterClientOutput{ClientId: &clientInformation.ClientId, ClientSecret: &clientInformation.ClientSecret}
-	clientInformation.DeviceCode = *startDeviceAuthorization(oidcClient, &registerClientOutput, startUrl).DeviceCode
-	var clientInfoPointer *ClientInformation
-	clientInfoPointer = retrieveToken(oidcClient, Time{}, &clientInformation)
-	WriteStructToFile(clientInfoPointer, ClientInfoFileDestination(startUrl, configPath, ""))
-	return *clientInfoPointer
+// ProcessClientInformationForPortal resolves, validates, and refreshes authentication
+// state for the specified portal using isolated caching and portal-scoped locking.
+func ProcessClientInformationForPortal(oidcClient ssooidciface.SSOOIDCAPI, timer Timer, startURL, region, configPath string) *ClientInformation {
+	info, err := processClientInformationForPortal(oidcClient, timer, startURL, region, configPath)
+	if err != nil {
+		zap.S().Fatal(err)
+	}
+	return info
+}
+
+func logCacheDiagnostic(status CacheStatus, startURL, region, cachePath string, err error) {
+	switch status {
+	case CacheStatusMissing:
+		zap.S().Debugf("Cache file missing for portal %s (region=%s): %s", startURL, region, cachePath)
+	case CacheStatusUnreadable:
+		zap.S().Warnf("Cache file unreadable for portal %s (region=%s) at %s: %v", startURL, region, cachePath, err)
+	case CacheStatusInvalid:
+		zap.S().Warnf("Invalid cached authentication for portal %s (region=%s) at %s; re-registering: %v", startURL, region, cachePath, err)
+	case CacheStatusIdentityMismatch:
+		zap.S().Warnf("Portal identity mismatch in cache %s for portal %s (region=%s): %v", cachePath, startURL, region, err)
+	case CacheStatusExpired:
+		zap.S().Infof("Access token expired for portal %s (region=%s) at %s", startURL, region, cachePath)
+	case CacheStatusValid:
+		zap.S().Debugf("Authentication reused for portal %s (region=%s) from %s", startURL, region, cachePath)
+	}
+}
+
+func processClientInformationForPortal(oidcClient ssooidciface.SSOOIDCAPI, timer Timer, startURL, region, configPath string) (*ClientInformation, error) {
+	if timer == nil {
+		timer = Time{}
+	}
+	trimmedStart := strings.TrimSpace(startURL)
+	trimmedRegion := strings.TrimSpace(region)
+	primaryCachePath := PortalCacheFileDestination(trimmedStart, trimmedRegion, "access-token")
+
+	clientInfo, cachePath, status, readErr := ReadClientInformationWithFallback(trimmedStart, trimmedRegion, configPath)
+	logCacheDiagnostic(status, trimmedStart, trimmedRegion, cachePath, readErr)
+	if status == CacheStatusValid && clientInfo != nil {
+		return clientInfo, nil
+	}
+
+	lockPath := portalLockFilePath(trimmedStart, trimmedRegion)
+	if err := acquireLockFile(lockPath, timer.Now()); err != nil {
+		return nil, err
+	}
+	defer releaseLockFile(lockPath)
+
+	// Re-check cache after acquiring the portal lock in case another process completed auth.
+	clientInfo, cachePath, status, readErr = ReadClientInformationWithFallback(trimmedStart, trimmedRegion, configPath)
+	if status == CacheStatusValid && clientInfo != nil {
+		logCacheDiagnostic(status, trimmedStart, trimmedRegion, cachePath, readErr)
+		return clientInfo, nil
+	}
+
+	if status == CacheStatusExpired && clientInfo != nil {
+		zap.S().Infof("Access token expired for portal %s (region=%s); starting token renewal", trimmedStart, trimmedRegion)
+		renewed, err := handleOutdatedAccessToken(*clientInfo, oidcClient, timer, trimmedStart, trimmedRegion)
+		if err != nil {
+			return nil, err
+		}
+		return renewed, nil
+	}
+
+	zap.S().Infof("Authentication required for portal %s (region=%s)", trimmedStart, trimmedRegion)
+	registered, err := registerClient(oidcClient, trimmedStart)
+	if err != nil {
+		return nil, err
+	}
+	registered.Region = trimmedRegion
+	authed, err := retrieveToken(oidcClient, timer, registered)
+	if err != nil {
+		return nil, err
+	}
+	authed.Region = trimmedRegion
+	WriteStructToFile(authed, primaryCachePath)
+	return authed, nil
+}
+
+func handleOutdatedAccessToken(clientInformation ClientInformation, oidcClient ssooidciface.SSOOIDCAPI, timer Timer, startURL, region string) (*ClientInformation, error) {
+	registerClientOutput := ssooidc.RegisterClientOutput{
+		ClientId:     &clientInformation.ClientId,
+		ClientSecret: &clientInformation.ClientSecret,
+	}
+	sdao, err := startDeviceAuthorization(oidcClient, &registerClientOutput, startURL)
+	if err != nil {
+		return nil, err
+	}
+	clientInformation.DeviceCode = *sdao.DeviceCode
+	clientInfoPointer, err := retrieveToken(oidcClient, timer, &clientInformation)
+	if err != nil {
+		return nil, err
+	}
+	clientInfoPointer.Region = strings.TrimSpace(region)
+	WriteStructToFile(clientInfoPointer, PortalCacheFileDestination(startURL, region, "access-token"))
+	return clientInfoPointer, nil
 }
 
 func generateCreateTokenInput(clientInformation *ClientInformation) ssooidc.CreateTokenInput {
@@ -163,12 +382,17 @@ func generateCreateTokenInput(clientInformation *ClientInformation) ssooidc.Crea
 	}
 }
 
-func registerClient(oidc ssooidciface.SSOOIDCAPI, startUrl string) *ClientInformation {
+func registerClient(oidc ssooidciface.SSOOIDCAPI, startUrl string) (*ClientInformation, error) {
 	rci := ssooidc.RegisterClientInput{ClientName: aws.String(clientName), ClientType: aws.String(clientType)}
 	rco, err := oidc.RegisterClient(&rci)
-	check(err)
+	if err != nil {
+		return nil, err
+	}
 
-	sdao := startDeviceAuthorization(oidc, rco, startUrl)
+	sdao, err := startDeviceAuthorization(oidc, rco, startUrl)
+	if err != nil {
+		return nil, err
+	}
 
 	return &ClientInformation{
 		ClientId:                *rco.ClientId,
@@ -177,19 +401,21 @@ func registerClient(oidc ssooidciface.SSOOIDCAPI, startUrl string) *ClientInform
 		DeviceCode:              *sdao.DeviceCode,
 		VerificationUriComplete: *sdao.VerificationUriComplete,
 		StartUrl:                startUrl,
-	}
+	}, nil
 }
 
-func startDeviceAuthorization(oidc ssooidciface.SSOOIDCAPI, rco *ssooidc.RegisterClientOutput, startUrl string) ssooidc.StartDeviceAuthorizationOutput {
+func startDeviceAuthorization(oidc ssooidciface.SSOOIDCAPI, rco *ssooidc.RegisterClientOutput, startUrl string) (ssooidc.StartDeviceAuthorizationOutput, error) {
 	sdao, err := oidc.StartDeviceAuthorization(&ssooidc.StartDeviceAuthorizationInput{ClientId: rco.ClientId, ClientSecret: rco.ClientSecret, StartUrl: &startUrl})
-	check(err)
+	if err != nil {
+		return ssooidc.StartDeviceAuthorizationOutput{}, err
+	}
 	zap.S().Warnf("Please verify your client request: %s", *sdao.VerificationUriComplete)
 
 	if !Config.Headless {
 		openUrlInBrowser(*sdao.VerificationUriComplete)
 	}
 
-	return *sdao
+	return *sdao, nil
 }
 
 func openUrlInBrowser(url string) {
@@ -241,66 +467,120 @@ func isWindowsSubsystemForLinuxOS() bool {
 	return false
 }
 
-func retrieveToken(client ssooidciface.SSOOIDCAPI, timer Timer, info *ClientInformation) *ClientInformation {
+func tokenExpiry(now time.Time, expiresIn *int64) time.Time {
+	duration := defaultTokenDuration
+	if expiresIn != nil && *expiresIn > 0 {
+		duration = time.Duration(*expiresIn) * time.Second
+	}
+	expiresAt := now.Add(duration - tokenSafetyBuffer)
+	if expiresAt.Before(now) {
+		return now
+	}
+	return expiresAt
+}
+
+func retrieveToken(client ssooidciface.SSOOIDCAPI, timer Timer, info *ClientInformation) (*ClientInformation, error) {
 	input := generateCreateTokenInput(info)
 	for {
 		cto, err := client.CreateToken(&input)
 		if err != nil {
 			var awsErr awserr.Error
-			if errors.As(err, &awsErr) {
-				if awsErr.Code() == "AuthorizationPendingException" {
-					zap.S().Infof("Still waiting for authorization...")
-					time.Sleep(3 * time.Second)
-					continue
-				} else {
-					zap.S().Fatal(err)
-				}
+			if errors.As(err, &awsErr) && awsErr.Code() == "AuthorizationPendingException" {
+				zap.S().Infof("Still waiting for authorization...")
+				time.Sleep(3 * time.Second)
+				continue
 			}
-		} else {
-			info.AccessToken = *cto.AccessToken
-			info.AccessTokenExpiresAt = timer.Now().Add(time.Hour*8 - time.Minute*5)
-			return info
+			return nil, err
 		}
+		if cto == nil || cto.AccessToken == nil {
+			return nil, errors.New("CreateToken returned an empty access token")
+		}
+		info.AccessToken = *cto.AccessToken
+		info.AccessTokenExpiresAt = tokenExpiry(timer.Now(), cto.ExpiresIn)
+		return info, nil
 	}
 }
 
 type lockfile struct {
 	LockTime time.Time `json:"lockTime"`
+	PID      int       `json:"pid,omitempty"`
 }
 
-func unlockAuthorizationFlow() {
-	_ = os.Remove(os.TempDir() + "/go-aws-sso.lock")
+func portalLockFilePath(startURL, region string) string {
+	return filepath.Join(os.TempDir(), fmt.Sprintf("go-aws-sso-%s.lock", PortalCacheKey(startURL, region)))
 }
 
-func lockAuthorizationFlow() {
-	lf := lockfile{LockTime: time.Now()}
-	lockBytes, err := json.Marshal(lf)
-	if err != nil {
-		zap.S().Error("Something went wrong while marshalling the temporary lock file", err)
+func releaseLockFile(lockPath string) {
+	if lockPath == "" {
+		return
 	}
-
-	err = os.WriteFile(os.TempDir()+"/go-aws-sso.lock", lockBytes, 0644)
-	if err != nil {
-		zap.S().Error("Something went wrong writing the temporary lock file", err)
-	}
+	_ = os.Remove(lockPath)
 }
 
-func isAuthorizationFlowLocked() bool {
-	lockBytes, err := os.ReadFile(os.TempDir() + "/go-aws-sso.lock")
-	var pathError *os.PathError
-	if err != nil {
-		if errors.As(err, &pathError) {
-			zap.S().Debug("No lock file found")
-			return false
+func acquireLockFile(lockPath string, now time.Time) error {
+	const maxAttempts = 3
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err == nil {
+			lf := lockfile{LockTime: now, PID: os.Getpid()}
+			lockBytes, marshalErr := json.Marshal(lf)
+			if marshalErr != nil {
+				_ = f.Close()
+				_ = os.Remove(lockPath)
+				return marshalErr
+			}
+			if _, writeErr := f.Write(lockBytes); writeErr != nil {
+				_ = f.Close()
+				_ = os.Remove(lockPath)
+				return writeErr
+			}
+			if syncErr := f.Sync(); syncErr != nil {
+				_ = f.Close()
+				_ = os.Remove(lockPath)
+				return syncErr
+			}
+			if closeErr := f.Close(); closeErr != nil {
+				_ = os.Remove(lockPath)
+				return closeErr
+			}
+			return nil
 		}
-		zap.S().Error("Something went wrong while reading the temporary lock file", err)
+		if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		stale, checkErr := isLockFileStale(lockPath, now)
+		if errors.Is(checkErr, os.ErrNotExist) {
+			continue
+		}
+		if !stale {
+			return errors.New(lockedAuthFlowMsg)
+		}
+		zap.S().Warnf("Removing stale authorization lock file: %s", lockPath)
+		if rmErr := os.Remove(lockPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return rmErr
+		}
 	}
-	lf := lockfile{}
-	err = json.Unmarshal(lockBytes, &lf)
-	if err != nil {
-		zap.S().Error("Something went wrong while unmarshalling the temporary lock file", err)
-		return false
-	}
+	return errors.New(lockedAuthFlowMsg)
+}
 
-	return time.Now().Before(lf.LockTime.Add(time.Minute))
+func isLockFileStale(lockPath string, now time.Time) (bool, error) {
+	lockBytes, err := os.ReadFile(lockPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+		zap.S().Errorf("Something went wrong while reading the temporary lock file %s: %v", lockPath, err)
+		return false, err
+	}
+	var lf lockfile
+	if err := json.Unmarshal(lockBytes, &lf); err == nil && !lf.LockTime.IsZero() {
+		return !now.Before(lf.LockTime.Add(authLockStaleAfter)), nil
+	}
+	// If the file is empty or corrupt, fall back to its modification time so a
+	// newly created lock file being populated by another process is not removed.
+	fi, statErr := os.Stat(lockPath)
+	if statErr != nil {
+		return false, statErr
+	}
+	return !now.Before(fi.ModTime().Add(authLockStaleAfter)), nil
 }

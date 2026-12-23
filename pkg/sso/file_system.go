@@ -1,6 +1,7 @@
 package sso
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -54,28 +55,61 @@ func ProcessCredentialProcessTemplateWithConfigPath(accountId string, roleName s
 	return processCredentialProcessTemplateWithExeName(exeName, accountId, roleName, region, profile, configPath)
 }
 
-func processCredentialProcessTemplateWithExeName(exeName string, accountId string, roleName string, region string, profile string, configPath string) CredentialsFileTemplate {
+// ProcessCredentialProcessTemplateWithPortal builds a credential_process command
+// pinned to the originating portal context and optional config path.
+func ProcessCredentialProcessTemplateWithPortal(profile, roleName, accountId, configPath, portalName, startURL, region string, pinIdentity bool) string {
+	exeName, err := os.Executable()
+	check(err)
+	if configPath != "" {
+		configPath, err = filepath.Abs(configPath)
+		check(err)
+	}
+	return formatCredentialProcessCommand(exeName, profile, roleName, accountId, configPath, portalName, startURL, region, pinIdentity)
+}
+
+func formatCredentialProcessCommand(exeName, profile, roleName, accountId, configPath, portalName, startURL, region string, pinIdentity bool) string {
 	args := []string{exeName}
 	if configPath != "" {
 		args = append(args, "--config-path", configPath)
 	}
+	trimmedPortal := strings.TrimSpace(portalName)
+	if trimmedPortal != "" {
+		args = append(args, "--portal", trimmedPortal)
+	}
+	if pinIdentity || trimmedPortal == "" {
+		if trimmedStartURL := strings.TrimSpace(startURL); trimmedStartURL != "" {
+			args = append(args, "--start-url", trimmedStartURL)
+		}
+		if trimmedRegion := strings.TrimSpace(region); trimmedRegion != "" {
+			args = append(args, "--region", trimmedRegion)
+		}
+	}
 	args = append(args, "assume", "-q", "-a", accountId, "-n", roleName, "-p", profile)
+	return strings.Join(quoteCommandArgs(args), " ")
+}
+
+func quoteCommandArgs(args []string) []string {
+	quoted := make([]string, len(args))
 	// Select OS-specific argument quoting for Windows support.
 	for i, arg := range args {
 		if arg != "" && !strings.ContainsAny(arg, " \t\r\n\"\\$`'&;|<>()!%*?#") {
+			quoted[i] = arg
 			continue
 		}
 		if runtime.GOOS == "windows" {
-			args[i] = windows.Argv.Quote(arg)
+			quoted[i] = windows.Argv.Quote(arg)
 		} else {
-			args[i] = unix.SingleQuote.Quote(arg)
+			quoted[i] = unix.SingleQuote.Quote(arg)
 		}
 	}
-	profileTemplate := CredentialsFileTemplate{
-		CredentialProcess: strings.Join(args, " "),
+	return quoted
+}
+
+func processCredentialProcessTemplateWithExeName(exeName string, accountId string, roleName string, region string, profile string, configPath string) CredentialsFileTemplate {
+	return CredentialsFileTemplate{
+		CredentialProcess: formatCredentialProcessCommand(exeName, profile, roleName, accountId, configPath, "", "", "", false),
 		Region:            region,
 	}
-	return profileTemplate
 }
 
 func GetCredentialsFilePath() string {
@@ -93,9 +127,9 @@ func WriteAWSCredentialsFile(template *CredentialsFileTemplate, profile string) 
 
 func createCredentialsFile() {
 	dir := path.Dir(CredentialsFilePath)
-	err := os.MkdirAll(dir, 0755)
+	err := os.MkdirAll(dir, 0700)
 	check(err)
-	f, err := os.OpenFile(CredentialsFilePath, os.O_CREATE, 0644)
+	f, err := os.OpenFile(CredentialsFilePath, os.O_CREATE, 0600)
 	check(err)
 	defer f.Close()
 }
@@ -107,7 +141,11 @@ func writeIniFile(template *CredentialsFileTemplate, profile string) {
 	recreateSection(template, profile, cfg)
 
 	zap.S().Debugf("Saving ini file to %s", CredentialsFilePath)
-	cfg.SaveTo(CredentialsFilePath)
+	var buf bytes.Buffer
+	_, err = cfg.WriteTo(&buf)
+	check(err)
+	err = writeFileAtomic(CredentialsFilePath, buf.Bytes(), 0600)
+	check(err)
 }
 
 func recreateSection(template *CredentialsFileTemplate, profile string, cfg *ini.File) {
@@ -117,6 +155,7 @@ func recreateSection(template *CredentialsFileTemplate, profile string, cfg *ini
 	check(err)
 	zap.S().Debugf("Reflecting profile [%s] in credentials file", profile)
 	err = sec.ReflectFrom(template)
+	check(err)
 }
 
 // isFileOrFolderExisting
@@ -136,24 +175,64 @@ func isFileOrFolderExisting(target string) bool {
 func ReadClientInformation(file string) (ClientInformation, error) {
 	if isFileOrFolderExisting(file) {
 		clientInformation := ClientInformation{}
-		content, _ := os.ReadFile(file)
-		err := json.Unmarshal(content, &clientInformation)
-		check(err)
+		content, err := os.ReadFile(file)
+		if err != nil {
+			return ClientInformation{}, err
+		}
+		err = json.Unmarshal(content, &clientInformation)
+		if err != nil {
+			return ClientInformation{}, err
+		}
 		return clientInformation, nil
 	}
 	return ClientInformation{}, errors.New("no ClientInformation exist")
 }
 
 func WriteStructToFile(payload interface{}, dest string) {
-	targetDir := filepath.Dir(dest)
-	if !isFileOrFolderExisting(targetDir) {
-		err := os.MkdirAll(targetDir, 0700)
-		check(err)
-	}
 	file, err := json.MarshalIndent(payload, "", " ")
 	check(err)
-	err = os.WriteFile(dest, file, 0600)
+	err = writeFileAtomic(dest, file, 0600)
 	check(err)
+}
+
+func writeFileAtomic(dest string, data []byte, perm os.FileMode) error {
+	targetDir := filepath.Dir(dest)
+	if !isFileOrFolderExisting(targetDir) {
+		if err := os.MkdirAll(targetDir, 0700); err != nil {
+			return err
+		}
+	}
+	tmpFile, err := os.CreateTemp(targetDir, ".go-aws-sso-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmpFile.Chmod(perm); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, dest); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func check(err error) {
