@@ -20,7 +20,8 @@ Make working with AWS SSO on local machines an ease.
 * Utilize AWSs `credential_process` to avoid storing credentials locally
   * Locks concurrent calls to `credential_process` to no DDoS your Browser (this behaviour occurs from time to time when using e.g. the k8s plugin for IntelliJ)
 * Refresh credentials based on your previously chosen account and role (if you've chosen to persist your credentials)
-* Store your Start-URL and region
+* Store your Start-URL and region, or manage multiple SSO portals in a single config file
+* Isolate authentication tokens, lock files, and `last-usage` state per portal
 * Set different profiles for your different accounts
 
 ## Getting Started
@@ -72,6 +73,7 @@ OPTIONS:
    --force                         removes the temporary access token and forces the retrieval of a new token (default: false)
    --debug                         enables debug logging (default: false)
    --headless                      show the verification URL without opening it in a browser (default: false)
+   --portal value                  select or override the configured SSO portal for this invocation
    --role-name value, -n value     The role name you want to assume
    --account-id value, -a value    The account id where your role lives in
    --quiet, -q                     disables logger output (default: false)
@@ -79,12 +81,11 @@ OPTIONS:
 ```
 
 * Execute `go-aws-sso assume --account-id YOUR_ID --role-name YOUR_ROLE_NAME`
-* Optionally: Set / override your start url and region via flag
-
+* Optionally: Set / override your portal (`--portal NAME`), start url, and region via flag
 
 ### Refresh Credentials
 
-Refreshing credentials is only useful, if you persist your credentials (SecretAccessKey etc.) in your `~/.aws/credentials` file
+Refreshing credentials is only useful, if you persist your credentials (SecretAccessKey etc.) in your `~/.aws/credentials` file. Refresh state (`last-usage`) is isolated per portal, so switching portals refreshes each portal's own last account and role (falling back to the legacy `last-usage` file if the portal-scoped file does not exist yet).
 
 ```
 $ go-aws-sso help refresh
@@ -105,14 +106,84 @@ OPTIONS:
    --force                      removes the temporary access token and forces the retrieval of a new token (default: false)
    --debug                      enables debug logging (default: false)
    --headless                   show the verification URL without opening it in a browser (default: false)
+   --portal value               select or override the configured SSO portal for this invocation
    --help, -h                   show help
 ```
 
+### Multi-Portal Support
+
+Define multiple named SSO portals in a single YAML configuration file (defaults to `go-aws-sso/config.yml` inside the OS user config directory):
+
+```yaml
+region: "eu-central-1" # optional fallback when a portal omits region
+default-portal: "portal-a"
+portals:
+  portal-a:
+    start-url: "https://portal-a.awsapps.com/start"
+    region: "eu-central-1" # optional per-portal override
+  portal-b:
+    start-url: "https://portal-b.awsapps.com/start"
+    region: "us-east-1"
+```
+
+#### Managing Portals
+
+```bash
+# Add a portal (add --default to set it as default-portal)
+go-aws-sso portal add portal-a --start-url https://portal-a.awsapps.com/start --region eu-central-1 --default
+go-aws-sso portal add portal-b --start-url https://portal-b.awsapps.com/start --region us-east-1
+
+# List configured portals and their local authentication status
+go-aws-sso portal list
+
+# Switch the active portal (persists in .active-portal next to the config file)
+go-aws-sso portal use portal-b
+
+# Omit the name to choose interactively
+go-aws-sso portal use
+
+# Inspect, update, or remove a portal (remove does not delete AWS credential profiles)
+go-aws-sso portal show portal-a
+go-aws-sso portal edit portal-a --region eu-west-1
+go-aws-sso portal remove portal-b
+```
+
+#### Active Portal, Default Portal, and `--portal` Override
+
+Portal selection follows this precedence order:
+
+1. Explicit `--portal <name>` flag (one-off override without changing the active portal)
+2. Persisted active portal set by `go-aws-sso portal use` (stored in `.active-portal` alongside the config file)
+3. Configured `default-portal` in YAML
+4. The sole portal when only one is defined under `portals:`
+5. Legacy top-level `start-url` / `region` single-portal configuration
+
+`--portal` can be passed globally before a subcommand or on `assume` / `refresh`:
+
+```bash
+go-aws-sso --portal portal-b assume --account-id YOUR_ID --role-name YOUR_ROLE_NAME --profile portal-b-dev
+go-aws-sso --portal portal-a refresh --profile portal-a-dev --persist
+```
+
+#### Cache Isolation, Locking, and `credential_process`
+
+* **Authentication cache isolation:** Portal-scoped cache files in `~/.aws/sso/cache/` are keyed by the SHA-256 hash of the portal's `(start-url, region)` (`go-aws-sso-<hash>.json` for tokens and `go-aws-sso-last-usage-<hash>.json` for refresh state). Renaming a portal in YAML does not invalidate cached authentication as long as its start URL and region stay the same. Legacy cache files are still reused when present and their identity matches.
+* **Portal-scoped locking:** Authorization locks live in the temp directory as `go-aws-sso-<hash>.lock`, so concurrent flows for different portals stay independent while concurrent flows for the same portal are serialized.
+* **Isolated `--force` and 401 renewal:** Forcing reauthentication or retrying after a 401 removes only the resolved portal's token cache and leaves other portals untouched.
+* **Pinned `credential_process` identity:** Generated `credential_process` entries pin the originating `--portal`, `--start-url`, `--region`, and `--config-path` (when set), so switching active portals never breaks credential renewal for existing AWS profiles.
+
 ### Configuration
 
-Use the optional global `--config-path` flag before any subcommand to choose both the directory and YAML filename, for example to switch between SSO portals:
+Existing single-portal YAML configs continue to work unchanged without needing `portals:` or `default-portal`:
 
-**Note:** `--config-path` is optional, but when used it must appear before any subcommand (`assume`, `refresh`, or `config`), not among the subcommand's options.
+```yaml
+start-url: "https://your-company.awsapps.com/start"
+region: "eu-central-1"
+```
+
+You can also continue using the optional global `--config-path` flag before any subcommand to choose both the directory and YAML filename:
+
+**Note:** `--config-path` is optional, but when used it must appear before any subcommand (`portal`, `assume`, `refresh`, or `config`), not among the subcommand's options.
 
 ```bash
 go-aws-sso --config-path "$HOME/sso/portal-a.yaml"
@@ -120,21 +191,12 @@ go-aws-sso --config-path "$HOME/sso/portal-a.yaml" config generate --start-url Y
 go-aws-sso --config-path "$HOME/sso/portal-b.yaml" assume --account-id YOUR_ID --role-name YOUR_ROLE_NAME --profile YOUR_PROFILE_NAME
 ```
 
-Cache files stay in `~/.aws/sso/cache/`:
+Cache files stay in `~/.aws/sso/cache/`. When a portal-scoped SHA-256 cache file does not exist yet, legacy files are checked for backward compatibility:
 
-- Without `--config-path`: existing `access-token.json` and `last-usage.json` are reused, even with `--start-url`.
-- With `--config-path`: filenames include the portal hostname, e.g. `access-token-company.awsapps.com.json` and `last-usage-company.awsapps.com.json`. Sign in and select an account and role on first use.
+- Without `--config-path`: legacy `access-token.json` (when its start URL and region match) and `last-usage.json` are reused.
+- With `--config-path`: legacy hostname-suffixed files such as `access-token-company.awsapps.com.json` (when its start URL and region match) and `last-usage-company.awsapps.com.json` are reused.
 
-Custom configs with the same hostname share a cache. Keep the start URL consistent to avoid reauthentication. `--force` removes only the selected cache's token.
-
-Each file can supply the portal settings:
-
-```yaml
-start-url: "https://your-company.awsapps.com/start"
-region: "eu-central-1"
-```
-
-Explicit CLI flags override YAML values. The selected path is also used by `config generate` and `config edit`. If it does not exist, the file and parent directories are created using supplied settings, prompting for missing values. Without `--config-path`, the existing default remains: `go-aws-sso/config.yml` inside the OS user config directory.
+Explicit CLI flags override YAML values. The selected path is also used by `config generate`, `config edit`, and `portal` subcommands (along with its sibling `.active-portal` file). If it does not exist, the file and parent directories are created using supplied settings, prompting for missing values. Without `--config-path`, the existing default remains: `go-aws-sso/config.yml` inside the OS user config directory.
 
 * If you want to point to a specific non-default Browser, do so via the `BROWSER` environment variable
 
@@ -233,12 +295,14 @@ VERSION:
 
 COMMANDS:
    config   Handles configuration. Note: Config location defaults to $HOME/$CONFIG_DIR/go-aws-sso/config.yml
+   portal   Manage configured SSO portals
    refresh  Refresh your previously used credentials.
    assume   Assume directly into an account and SSO role
    help, h  Shows a list of commands or help for one command
 
 GLOBAL OPTIONS:
    --config-path value          path to the YAML config file (defaults to the OS user config directory/go-aws-sso/config.yml)
+   --portal value               select or override the configured SSO portal for this invocation
    --start-url value, -u value  set / override the SSO login start-url. (Example: https://my-login.awsapps.com/start#/)
    --region value, -r value     set / override the AWS region
    --profile value, -p value    the profile name you want to set in your ~/.aws/credentials file (default: "default")
