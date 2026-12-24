@@ -957,7 +957,8 @@ func runInteractivePortalFlow(
 
 	for {
 		if switched && stdoutIsTerminal() {
-			fmt.Print("\r\033[1A\033[2K")
+			// promptui's interrupt path leaves a cleared blank line below Portal: and an unflushed moveUp, so clear two lines.
+			fmt.Print("\r\033[1A\033[2K\033[1A\033[2K")
 		}
 
 		sess := sessions[currentPortal.Name]
