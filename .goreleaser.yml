@@ -21,10 +21,10 @@ release:
 
 homebrew_casks:
   - repository:
-      owner: theurichde
-      name: homebrew-go-aws-sso
+      owner: mikelorant
+      name: homebrew-tap
     directory: Casks
-    homepage: https://github.com/theurichde/go-aws-sso
+    homepage: https://github.com/mikelorant/go-aws-sso
     description: "Interactive CLI tool for AWS Single Sign-On (SSO)"
     license: MIT
     binaries:
