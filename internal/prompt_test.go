@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/chzyer/readline"
@@ -114,6 +116,188 @@ func TestTabInterceptReadCloser(t *testing.T) {
 		if w.TabPressed() {
 			t.Fatal("expected TabPressed() == false")
 		}
+	})
+}
+
+type trackingWriteCloser struct {
+	mu     sync.Mutex
+	buf    bytes.Buffer
+	closed bool
+}
+
+func (w *trackingWriteCloser) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func (w *trackingWriteCloser) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.closed = true
+	return nil
+}
+
+func (w *trackingWriteCloser) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func TestUpdateCursorY(t *testing.T) {
+	tests := []struct {
+		name  string
+		start int
+		input string
+		want  int
+	}{
+		{
+			name:  "newlines advance cursor",
+			start: 0,
+			input: "line1\nline2\nline3\n",
+			want:  3,
+		},
+		{
+			name:  "moveUp and moveDown adjust cursor",
+			start: 2,
+			input: "\033[1Afoo\033[1Bbar\033[1B",
+			want:  3,
+		},
+		{
+			name:  "moveUp clamps at zero",
+			start: 1,
+			input: "\033[1A\033[1A\033[1A",
+			want:  0,
+		},
+		{
+			name:  "multi-digit moveUp and moveDown",
+			start: 1,
+			input: "\033[12B\033[5A\033[20A",
+			want:  0,
+		},
+		{
+			name:  "unrelated ANSI sequences ignored",
+			start: 2,
+			input: "\033[2K\r\033[?25l\033[32mhello\033[0m",
+			want:  2,
+		},
+		{
+			name:  "screenbuf redraw sequence",
+			start: 0,
+			input: "\033[2K\rSelect\n\033[2K\rItem 1\n\033[2K\rItem 2\n\033[1A\033[1A",
+			want:  1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := updateCursorY(tt.start, []byte(tt.input)); got != tt.want {
+				t.Errorf("updateCursorY(%d, %q) = %d, want %d", tt.start, tt.input, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestTabAwareStdout(t *testing.T) {
+	t.Run("forwards writes and tracks curY before Tab", func(t *testing.T) {
+		var tabPressed atomic.Bool
+		dst := &trackingWriteCloser{}
+		out := newTabAwareStdout(dst, &tabPressed)
+
+		data := "header\nitem1\nitem2\n\033[1A"
+		n, err := out.Write([]byte(data))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if n != len(data) {
+			t.Fatalf("got n=%d, want %d", n, len(data))
+		}
+		if dst.String() != data {
+			t.Fatalf("got %q, want %q", dst.String(), data)
+		}
+
+		out.CleanupOnTab()
+		wantCleanup := "\r\033[2A\033[J\033[?25h"
+		if got := dst.String()[len(data):]; got != wantCleanup {
+			t.Fatalf("cleanup = %q, want %q", got, wantCleanup)
+		}
+
+		// curY should be reset to 0 after CleanupOnTab.
+		out.CleanupOnTab()
+		wantSecond := "\r\033[J\033[?25h"
+		if got := dst.String()[len(data)+len(wantCleanup):]; got != wantSecond {
+			t.Fatalf("second cleanup = %q, want %q", got, wantSecond)
+		}
+	})
+
+	t.Run("drops all writes once Tab is pressed", func(t *testing.T) {
+		var tabPressed atomic.Bool
+		dst := &trackingWriteCloser{}
+		out := newTabAwareStdout(dst, &tabPressed)
+
+		initial := "line1\nline2\n"
+		if _, err := out.Write([]byte(initial)); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		tabPressed.Store(true)
+
+		stale := "\033[1Astale redraw\n\n\n"
+		n, err := out.Write([]byte(stale))
+		if err != nil {
+			t.Fatalf("unexpected error on dropped write: %v", err)
+		}
+		if n != len(stale) {
+			t.Fatalf("got n=%d on dropped write, want %d", n, len(stale))
+		}
+		if dst.String() != initial {
+			t.Fatalf("stale write leaked to underlying writer: got %q, want %q", dst.String(), initial)
+		}
+
+		out.CleanupOnTab()
+		wantCleanup := "\r\033[2A\033[J\033[?25h"
+		if got := dst.String()[len(initial):]; got != wantCleanup {
+			t.Fatalf("cleanup = %q, want %q", got, wantCleanup)
+		}
+	})
+
+	t.Run("Close is a no-op", func(t *testing.T) {
+		var tabPressed atomic.Bool
+		dst := &trackingWriteCloser{}
+		out := newTabAwareStdout(dst, &tabPressed)
+
+		if err := out.Close(); err != nil {
+			t.Fatalf("unexpected close error: %v", err)
+		}
+		if dst.closed {
+			t.Fatal("underlying writer must not be closed")
+		}
+	})
+
+	t.Run("concurrent Write, Tab press, and CleanupOnTab are race-free", func(t *testing.T) {
+		var tabPressed atomic.Bool
+		dst := &trackingWriteCloser{}
+		out := newTabAwareStdout(dst, &tabPressed)
+
+		var wg sync.WaitGroup
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for j := 0; j < 200; j++ {
+					_, _ = out.Write([]byte("row\n\033[1A\033[1B"))
+				}
+			}()
+		}
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tabPressed.Store(true)
+			out.CleanupOnTab()
+		}()
+
+		wg.Wait()
 	})
 }
 

@@ -2,9 +2,11 @@ package internal
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/chzyer/readline"
@@ -85,20 +87,99 @@ func (t *tabInterceptReadCloser) TabPressed() bool {
 	return t.tabPressed.Load()
 }
 
+type tabAwareStdout struct {
+	w          io.WriteCloser
+	tabPressed *atomic.Bool
+	mu         sync.Mutex
+	curY       int
+}
+
+func newTabAwareStdout(w io.WriteCloser, tabPressed *atomic.Bool) *tabAwareStdout {
+	return &tabAwareStdout{
+		w:          w,
+		tabPressed: tabPressed,
+	}
+}
+
+func (t *tabAwareStdout) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	// Drop all writes once Tab is pressed so readline's racing listener.OnChange cannot redraw stale selector lines.
+	if t.tabPressed.Load() {
+		return len(p), nil
+	}
+	n, err := t.w.Write(p)
+	if n > 0 {
+		t.curY = updateCursorY(t.curY, p[:n])
+	}
+	return n, err
+}
+
+func (t *tabAwareStdout) Close() error {
+	return nil
+}
+
+func (t *tabAwareStdout) CleanupOnTab() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.curY > 0 {
+		fmt.Fprintf(t.w, "\r\033[%dA\033[J\033[?25h", t.curY)
+	} else {
+		fmt.Fprint(t.w, "\r\033[J\033[?25h")
+	}
+	t.curY = 0
+}
+
+func updateCursorY(curY int, p []byte) int {
+	for i := 0; i < len(p); i++ {
+		if p[i] == '\n' {
+			curY++
+			continue
+		}
+		if p[i] == '\033' && i+1 < len(p) && p[i+1] == '[' {
+			j := i + 2
+			n := 0
+			hasDigits := false
+			for j < len(p) && p[j] >= '0' && p[j] <= '9' {
+				n = n*10 + int(p[j]-'0')
+				hasDigits = true
+				j++
+			}
+			if j < len(p) && (p[j] == 'A' || p[j] == 'B') {
+				if !hasDigits {
+					n = 1
+				}
+				if p[j] == 'A' {
+					curY -= n
+					if curY < 0 {
+						curY = 0
+					}
+				} else {
+					curY += n
+				}
+				i = j
+			}
+		}
+	}
+	return curY
+}
+
 func (p Prompter) SelectOrSwitchPortal(label string, toSelect []string, searcher func(input string, index int) bool) (int, string, error) {
 	wrapper := newTabInterceptReadCloser(os.Stdin)
+	out := newTabAwareStdout(NoBellStdout, &wrapper.tabPressed)
 	prompt := promptui.Select{
 		Label:             label,
 		Items:             toSelect,
 		Size:              20,
 		Searcher:          searcher,
 		StartInSearchMode: true,
-		Stdout:            NoBellStdout,
+		Stdout:            out,
 		Stdin:             wrapper,
 	}
 
 	index, value, err := prompt.Run()
 	if errors.Is(err, promptui.ErrInterrupt) && wrapper.TabPressed() {
+		out.CleanupOnTab()
 		return 0, "", ErrSwitchPortal
 	}
 	if err != nil {

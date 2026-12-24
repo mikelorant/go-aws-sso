@@ -1779,7 +1779,7 @@ func TestRunInteractivePortalFlowRetriesOn401AndUpdatesSession(t *testing.T) {
 }
 
 func TestRunInteractivePortalFlowRedrawGatingAndOrdering(t *testing.T) {
-	const ansiClearPrevLine = "\r\033[1A\033[2K\033[1A\033[2K"
+	const ansiClearPrevLine = "\r\033[1A\033[2K"
 
 	for _, tt := range []struct {
 		name  string
