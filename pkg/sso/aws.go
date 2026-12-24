@@ -429,7 +429,7 @@ func openUrlInBrowser(url string) {
 // OpenURLInBrowser opens the provided URL using BROWSER if set, or the OS default handler.
 // Returned errors intentionally omit the URL so callers can log them safely even for federated signin URLs.
 func OpenURLInBrowser(url string) error {
-	if env, ok := os.LookupEnv("BROWSER"); ok {
+	if env, ok := os.LookupEnv("BROWSER"); ok && strings.TrimSpace(env) != "" {
 		zap.S().Debugf("using BROWSER environment variable: %s", env)
 		if err := exec.Command(env, url).Start(); err != nil {
 			return fmt.Errorf("error while opening browser: %w", err)

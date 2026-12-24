@@ -360,9 +360,15 @@ func buildApp() *cli.App {
 					return cli.ShowSubcommandHelp(c)
 				}
 
-				debug := parsed.debug || c.Bool("debug")
-				headless := parsed.headless || c.Bool("headless")
-				initializeLoggerWithOptions(debug, c.Bool("quiet"))
+				debug := parsed.debug
+				if !parsed.debugSet {
+					debug = flagBool(c, "debug")
+				}
+				headless := parsed.headless
+				if !parsed.headlessSet {
+					headless = flagBool(c, "headless")
+				}
+				initializeLoggerWithOptions(debug, false)
 				LoadRuntimeConfig(headless)
 
 				region := parsed.region
@@ -568,16 +574,18 @@ func parsePortalSubcommandArgs(rawArgs []string, allowDefault bool) (portalComma
 }
 
 type consoleCommandArgs struct {
-	service    string
-	profile    string
-	profileSet bool
-	region     string
-	regionSet  bool
-	printOnly  bool
-	logout     bool
-	headless   bool
-	debug      bool
-	showHelp   bool
+	service     string
+	profile     string
+	profileSet  bool
+	region      string
+	regionSet   bool
+	printOnly   bool
+	logout      bool
+	headless    bool
+	headlessSet bool
+	debug       bool
+	debugSet    bool
+	showHelp    bool
 }
 
 // parseConsoleArgs parses console flags in any position relative to the optional
@@ -659,12 +667,14 @@ func parseConsoleArgs(rawArgs []string) (consoleCommandArgs, error) {
 				return consoleCommandArgs{}, err
 			}
 			parsed.headless = val
+			parsed.headlessSet = true
 		case "--debug":
 			val, err := parseBoolFlag()
 			if err != nil {
 				return consoleCommandArgs{}, err
 			}
 			parsed.debug = val
+			parsed.debugSet = true
 		default:
 			return consoleCommandArgs{}, fmt.Errorf("unknown flag: %s", flagName)
 		}
@@ -701,6 +711,18 @@ func flagString(c *cli.Context, name string) string {
 		}
 	}
 	return c.String(name)
+}
+
+func flagBool(c *cli.Context, name string) bool {
+	if c == nil {
+		return false
+	}
+	for _, ctx := range c.Lineage() {
+		if ctx.IsSet(name) {
+			return ctx.Bool(name)
+		}
+	}
+	return false
 }
 
 func isInteractive(c *cli.Context) bool {

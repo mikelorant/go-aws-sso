@@ -252,7 +252,11 @@ func openConsoleWithDeps(
 	if !opts.PrintOnly && !Config.Headless {
 		openErr = openURL(uri)
 		if openErr != nil {
-			zap.S().Warnf("Failed to open browser: %v", openErr)
+			if writerIsTerminal(out) {
+				zap.S().Warnf("Failed to open browser: %v", openErr)
+			} else {
+				fmt.Fprintf(os.Stderr, "Warning: failed to open browser: %v\n", openErr)
+			}
 		}
 	}
 

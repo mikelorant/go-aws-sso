@@ -1964,4 +1964,225 @@ func TestConsoleCommand(t *testing.T) {
 			t.Errorf("unexpected parsed args: %+v", parsed)
 		}
 	})
+
+	t.Run("global headless flag before console", func(t *testing.T) {
+		prevConfig := Config
+		Config = RuntimeConfig{Headless: false}
+		defer func() { Config = prevConfig }()
+
+		t.Setenv("BROWSER", filepath.Join(t.TempDir(), "nonexistent-browser"))
+		prevStderr := os.Stderr
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stderr = w
+		defer func() { os.Stderr = prevStderr }()
+
+		app := buildApp()
+		var buf bytes.Buffer
+		app.Writer = &buf
+		configPath := filepath.Join(t.TempDir(), "config.yml")
+		runErr := app.Run([]string{"go-aws-sso", "--config-path", configPath, "--headless", "console", "--logout"})
+
+		_ = w.Close()
+		os.Stderr = prevStderr
+		stderrBytes, _ := io.ReadAll(r)
+		_ = r.Close()
+
+		if runErr != nil {
+			t.Fatalf("--headless console --logout failed: %v", runErr)
+		}
+		if !Config.Headless {
+			t.Error("expected Config.Headless to be true when global --headless is set")
+		}
+		if len(stderrBytes) != 0 {
+			t.Errorf("expected no stderr output in headless mode, got %q", string(stderrBytes))
+		}
+		want := "https://signin.aws.amazon.com/oauth?Action=logout&redirect_uri=https://aws.amazon.com"
+		if strings.TrimSpace(buf.String()) != want {
+			t.Errorf("output = %q, want %q", buf.String(), want)
+		}
+	})
+
+	t.Run("subcommand headless=false overrides global headless", func(t *testing.T) {
+		prevConfig := Config
+		Config = RuntimeConfig{Headless: false}
+		defer func() { Config = prevConfig }()
+
+		t.Setenv("BROWSER", filepath.Join(t.TempDir(), "nonexistent-browser"))
+		prevStderr := os.Stderr
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stderr = w
+		defer func() { os.Stderr = prevStderr }()
+
+		app := buildApp()
+		var buf bytes.Buffer
+		app.Writer = &buf
+		configPath := filepath.Join(t.TempDir(), "config.yml")
+		runErr := app.Run([]string{"go-aws-sso", "--config-path", configPath, "--headless", "console", "--headless=false", "--logout"})
+
+		_ = w.Close()
+		os.Stderr = prevStderr
+		stderrBytes, _ := io.ReadAll(r)
+		_ = r.Close()
+
+		if runErr != nil {
+			t.Fatalf("--headless console --headless=false --logout failed: %v", runErr)
+		}
+		if Config.Headless {
+			t.Error("expected Config.Headless to be false when overridden by --headless=false")
+		}
+		if !strings.Contains(string(stderrBytes), "failed to open browser") {
+			t.Errorf("expected browser failure warning on stderr, got %q", string(stderrBytes))
+		}
+		want := "https://signin.aws.amazon.com/oauth?Action=logout&redirect_uri=https://aws.amazon.com"
+		if strings.TrimSpace(buf.String()) != want {
+			t.Errorf("output = %q, want %q", buf.String(), want)
+		}
+	})
+
+	t.Run("global debug flag before console", func(t *testing.T) {
+		prevLogger := zap.ReplaceGlobals(zap.NewNop())
+		defer prevLogger()
+
+		prevStdout := os.Stdout
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stdout = w
+		defer func() { os.Stdout = prevStdout }()
+
+		app := buildApp()
+		var buf bytes.Buffer
+		app.Writer = &buf
+		configPath := filepath.Join(t.TempDir(), "config.yml")
+		runErr := app.Run([]string{"go-aws-sso", "--config-path", configPath, "--debug", "console", "--logout", "--print"})
+
+		_ = w.Close()
+		os.Stdout = prevStdout
+		_, _ = io.ReadAll(r)
+		_ = r.Close()
+
+		if runErr != nil {
+			t.Fatalf("--debug console --logout --print failed: %v", runErr)
+		}
+		if !zap.L().Core().Enabled(zapcore.DebugLevel) {
+			t.Error("expected debug log level to be enabled when global --debug is set")
+		}
+		want := "https://signin.aws.amazon.com/oauth?Action=logout&redirect_uri=https://aws.amazon.com"
+		if strings.TrimSpace(buf.String()) != want {
+			t.Errorf("output = %q, want %q", buf.String(), want)
+		}
+	})
+
+	t.Run("subcommand debug=false overrides global debug", func(t *testing.T) {
+		prevLogger := zap.ReplaceGlobals(zap.NewNop())
+		defer prevLogger()
+
+		app := buildApp()
+		var buf bytes.Buffer
+		app.Writer = &buf
+		configPath := filepath.Join(t.TempDir(), "config.yml")
+		if err := app.Run([]string{"go-aws-sso", "--config-path", configPath, "--debug", "console", "--debug=false", "--logout", "--print"}); err != nil {
+			t.Fatalf("--debug console --debug=false --logout --print failed: %v", err)
+		}
+		if zap.L().Core().Enabled(zapcore.DebugLevel) {
+			t.Error("expected debug log level to be disabled when overridden by --debug=false")
+		}
+	})
+
+	t.Run("global region flag before console", func(t *testing.T) {
+		app := buildApp()
+		var buf bytes.Buffer
+		app.Writer = &buf
+		configPath := filepath.Join(t.TempDir(), "config.yml")
+		if err := app.Run([]string{"go-aws-sso", "--config-path", configPath, "--region", "us-gov-west-1", "console", "--logout", "--print"}); err != nil {
+			t.Fatalf("--region us-gov-west-1 console --logout --print failed: %v", err)
+		}
+		want := "https://signin.amazonaws-us-gov.com/oauth?Action=logout&redirect_uri=https://amazonaws-us-gov.com"
+		if strings.TrimSpace(buf.String()) != want {
+			t.Errorf("output = %q, want %q", buf.String(), want)
+		}
+	})
+
+	t.Run("parseConsoleArgs edge cases", func(t *testing.T) {
+		t.Run("help flag", func(t *testing.T) {
+			for _, flagName := range []string{"--help", "-h"} {
+				parsed, err := parseConsoleArgs([]string{flagName})
+				if err != nil {
+					t.Fatalf("parseConsoleArgs(%q) failed: %v", flagName, err)
+				}
+				if !parsed.showHelp {
+					t.Errorf("parseConsoleArgs(%q): expected showHelp=true", flagName)
+				}
+			}
+			if _, err := parseConsoleArgs([]string{"--help=true"}); err == nil {
+				t.Error("expected error for --help=true")
+			}
+		})
+
+		t.Run("invalid bool", func(t *testing.T) {
+			for _, arg := range []string{"--print=maybe", "--logout=nope", "--headless=bad", "--debug=2"} {
+				_, err := parseConsoleArgs([]string{arg})
+				if err == nil {
+					t.Errorf("expected error for %q, got nil", arg)
+					continue
+				}
+				if !strings.Contains(err.Error(), "invalid boolean value") {
+					t.Errorf("parseConsoleArgs(%q) error = %q, want substring %q", arg, err.Error(), "invalid boolean value")
+				}
+			}
+		})
+
+		t.Run("missing value", func(t *testing.T) {
+			for _, arg := range []string{"--profile", "-p", "--region", "-r"} {
+				_, err := parseConsoleArgs([]string{arg})
+				if err == nil {
+					t.Errorf("expected error for %q, got nil", arg)
+					continue
+				}
+				if !strings.Contains(err.Error(), "requires a value") {
+					t.Errorf("parseConsoleArgs(%q) error = %q, want substring %q", arg, err.Error(), "requires a value")
+				}
+			}
+		})
+
+		t.Run("unknown flag", func(t *testing.T) {
+			_, err := parseConsoleArgs([]string{"--bogus"})
+			if err == nil {
+				t.Fatal("expected error for --bogus, got nil")
+			}
+			if !strings.Contains(err.Error(), "unknown flag") {
+				t.Errorf("error = %q, want substring %q", err.Error(), "unknown flag")
+			}
+		})
+
+		t.Run("double dash separator", func(t *testing.T) {
+			parsed, err := parseConsoleArgs([]string{"--print", "--", "--not-a-flag"})
+			if err != nil {
+				t.Fatalf("parseConsoleArgs failed: %v", err)
+			}
+			if !parsed.printOnly || parsed.service != "--not-a-flag" {
+				t.Errorf("unexpected parsed args: %+v", parsed)
+			}
+		})
+
+		t.Run("tracks explicit false for headless and debug", func(t *testing.T) {
+			parsed, err := parseConsoleArgs([]string{"--headless=false", "--debug=false"})
+			if err != nil {
+				t.Fatalf("parseConsoleArgs failed: %v", err)
+			}
+			if !parsed.headlessSet || parsed.headless {
+				t.Errorf("unexpected headless state: headless=%t headlessSet=%t", parsed.headless, parsed.headlessSet)
+			}
+			if !parsed.debugSet || parsed.debug {
+				t.Errorf("unexpected debug state: debug=%t debugSet=%t", parsed.debug, parsed.debugSet)
+			}
+		})
+	})
 }

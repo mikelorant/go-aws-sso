@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 
@@ -320,8 +322,16 @@ func TestOpenConsole(t *testing.T) {
 		prevLogger := zap.ReplaceGlobals(zap.New(core))
 		defer prevLogger()
 
+		prevStderr := os.Stderr
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stderr = w
+		defer func() { os.Stderr = prevStderr }()
+
 		var out bytes.Buffer
-		err := openConsoleWithDeps(
+		runErr := openConsoleWithDeps(
 			&out,
 			ConsoleOptions{Service: "ec2", Region: "us-east-1"},
 			func(uri string) error {
@@ -335,16 +345,27 @@ func TestOpenConsole(t *testing.T) {
 				return fakeLoginURL, nil
 			},
 		)
-		if err != nil {
-			t.Fatalf("expected fallback to succeed, got %v", err)
+
+		_ = w.Close()
+		os.Stderr = prevStderr
+		stderrBytes, _ := io.ReadAll(r)
+		_ = r.Close()
+
+		if runErr != nil {
+			t.Fatalf("expected fallback to succeed, got %v", runErr)
 		}
-		if strings.TrimSpace(out.String()) != fakeLoginURL {
-			t.Errorf("output = %q, want %q", out.String(), fakeLoginURL)
+		if out.String() != fakeLoginURL+"\n" {
+			t.Errorf("output = %q, want raw URL %q", out.String(), fakeLoginURL+"\n")
 		}
-		for _, entry := range recordedLogs.All() {
-			if strings.Contains(entry.Message, "secret-token") || strings.Contains(entry.Message, fakeLoginURL) {
-				t.Errorf("warning log leaked console URL or token: %s", entry.Message)
-			}
+		if recordedLogs.Len() != 0 {
+			t.Errorf("expected no zap logs for non-TTY fallback, got %v", recordedLogs.All())
+		}
+		stderrStr := string(stderrBytes)
+		if !strings.Contains(stderrStr, "browser unavailable") {
+			t.Errorf("expected stderr warning with browser error, got %q", stderrStr)
+		}
+		if strings.Contains(stderrStr, "secret-token") || strings.Contains(stderrStr, fakeLoginURL) {
+			t.Errorf("stderr warning leaked console URL or token: %s", stderrStr)
 		}
 	})
 
