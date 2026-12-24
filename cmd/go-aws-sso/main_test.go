@@ -524,8 +524,8 @@ func Test_initializeLogger(t *testing.T) {
 			name:  "quiet flag only",
 			flags: []string{"--quiet"},
 			want: levelsEnabled{
-				fatal: false,
-				error: false,
+				fatal: true,
+				error: true,
 				warn:  false,
 				info:  false,
 				debug: false,
@@ -535,8 +535,8 @@ func Test_initializeLogger(t *testing.T) {
 			name:  "quiet flag alias only",
 			flags: []string{"-q"},
 			want: levelsEnabled{
-				fatal: false,
-				error: false,
+				fatal: true,
+				error: true,
 				warn:  false,
 				info:  false,
 				debug: false,
@@ -546,8 +546,8 @@ func Test_initializeLogger(t *testing.T) {
 			name:  "quiet flag alternate alias only",
 			flags: []string{"--non-interactive"},
 			want: levelsEnabled{
-				fatal: false,
-				error: false,
+				fatal: true,
+				error: true,
 				warn:  false,
 				info:  false,
 				debug: false,
@@ -557,8 +557,8 @@ func Test_initializeLogger(t *testing.T) {
 			name:  "quiet flag overrides debug flag",
 			flags: []string{"--debug", "--quiet"},
 			want: levelsEnabled{
-				fatal: false,
-				error: false,
+				fatal: true,
+				error: true,
 				warn:  false,
 				info:  false,
 				debug: false,
@@ -602,6 +602,56 @@ func Test_initializeLogger(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("quiet routes errors to stderr and suppresses stdout", func(t *testing.T) {
+		origStdout, origStderr := os.Stdout, os.Stderr
+		rOut, wOut, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		rErr, wErr, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stdout, os.Stderr = wOut, wErr
+		t.Cleanup(func() {
+			os.Stdout, os.Stderr = origStdout, origStderr
+		})
+
+		flagSet := flag.NewFlagSet("test-quiet-output", flag.ContinueOnError)
+		flagSet.Bool("debug", false, "")
+		flagSet.Bool("quiet", true, "")
+		initializeLogger(cli.NewContext(nil, flagSet, nil))
+
+		zap.S().Debug("quiet-debug")
+		zap.S().Info("quiet-info")
+		zap.S().Warn("quiet-warn")
+		zap.S().Error("quiet-error")
+		_ = zap.L().Sync()
+
+		_ = wOut.Close()
+		_ = wErr.Close()
+		os.Stdout, os.Stderr = origStdout, origStderr
+
+		var outBuf, errBuf bytes.Buffer
+		_, _ = outBuf.ReadFrom(rOut)
+		_, _ = errBuf.ReadFrom(rErr)
+		_ = rOut.Close()
+		_ = rErr.Close()
+
+		if outBuf.Len() != 0 {
+			t.Errorf("expected empty stdout in quiet mode, got %q", outBuf.String())
+		}
+		errStr := errBuf.String()
+		for _, suppressed := range []string{"quiet-debug", "quiet-info", "quiet-warn"} {
+			if strings.Contains(errStr, suppressed) {
+				t.Errorf("expected %q to be suppressed on stderr, got %q", suppressed, errStr)
+			}
+		}
+		if !strings.Contains(errStr, "quiet-error") {
+			t.Errorf("expected error log on stderr in quiet mode, got %q", errStr)
+		}
+	})
 }
 
 func TestPortalFlagBeforeAndAfterSubcommands(t *testing.T) {
@@ -660,7 +710,7 @@ func TestPortalFlagBeforeAndAfterSubcommands(t *testing.T) {
 		{
 			name:       "explicit region override wins over portal region",
 			args:       []string{"go-aws-sso", "--config-path", configPath, "--portal", "international", "--region", "us-west-2", "assume"},
-			wantName:   "international",
+			wantName:   "",
 			wantURL:    "https://international.awsapps.com/start",
 			wantRegion: "us-west-2",
 		},

@@ -1,6 +1,7 @@
 package sso
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -30,7 +31,7 @@ const grantType = "urn:ietf:params:oauth:grant-type:device_code"
 const clientType = "public"
 const clientName = "go-aws-sso"
 const lockedAuthFlowMsg = "There is already an authorization flow running. If you think that is wrong, try using --force"
-const authLockStaleAfter = time.Minute
+const authLockStaleAfter = 3 * time.Minute
 const tokenSafetyBuffer = 5 * time.Minute
 const defaultTokenDuration = 8 * time.Hour
 
@@ -317,11 +318,12 @@ func processClientInformationForPortal(oidcClient ssooidciface.SSOOIDCAPI, timer
 		return clientInfo, nil
 	}
 
-	lockPath := portalLockFilePath(trimmedStart, trimmedRegion)
-	if err := acquireLockFile(lockPath, timer.Now()); err != nil {
+	lockPath := PortalLockFilePath(trimmedStart, trimmedRegion)
+	lockOwner, err := acquireLockFile(lockPath, timer.Now())
+	if err != nil {
 		return nil, err
 	}
-	defer releaseLockFile(lockPath)
+	defer releaseLockFile(lockPath, lockOwner)
 
 	// Re-check cache after acquiring the portal lock in case another process completed auth.
 	clientInfo, cachePath, status, readErr = ReadClientInformationWithFallback(trimmedStart, trimmedRegion, configPath)
@@ -504,63 +506,91 @@ func retrieveToken(client ssooidciface.SSOOIDCAPI, timer Timer, info *ClientInfo
 type lockfile struct {
 	LockTime time.Time `json:"lockTime"`
 	PID      int       `json:"pid,omitempty"`
+	Owner    string    `json:"owner,omitempty"`
 }
 
-func portalLockFilePath(startURL, region string) string {
+func newLockOwnerToken() (string, error) {
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%d-%s", os.Getpid(), hex.EncodeToString(nonce[:])), nil
+}
+
+// PortalLockFilePath returns the portal-scoped temporary lock file path.
+func PortalLockFilePath(startURL, region string) string {
 	return filepath.Join(os.TempDir(), fmt.Sprintf("go-aws-sso-%s.lock", PortalCacheKey(startURL, region)))
 }
 
-func releaseLockFile(lockPath string) {
-	if lockPath == "" {
+func releaseLockFile(lockPath, owner string) {
+	if lockPath == "" || owner == "" {
+		return
+	}
+	lockBytes, err := os.ReadFile(lockPath)
+	if err != nil {
+		return
+	}
+	var lf lockfile
+	if err := json.Unmarshal(lockBytes, &lf); err != nil {
+		return
+	}
+	if lf.Owner != owner {
 		return
 	}
 	_ = os.Remove(lockPath)
 }
 
-func acquireLockFile(lockPath string, now time.Time) error {
+func acquireLockFile(lockPath string, now time.Time) (string, error) {
+	owner, err := newLockOwnerToken()
+	if err != nil {
+		return "", err
+	}
 	const maxAttempts = 3
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err == nil {
-			lf := lockfile{LockTime: now, PID: os.Getpid()}
+			lf := lockfile{LockTime: now, PID: os.Getpid(), Owner: owner}
 			lockBytes, marshalErr := json.Marshal(lf)
 			if marshalErr != nil {
 				_ = f.Close()
 				_ = os.Remove(lockPath)
-				return marshalErr
+				return "", marshalErr
 			}
 			if _, writeErr := f.Write(lockBytes); writeErr != nil {
 				_ = f.Close()
 				_ = os.Remove(lockPath)
-				return writeErr
+				return "", writeErr
 			}
 			if syncErr := f.Sync(); syncErr != nil {
 				_ = f.Close()
 				_ = os.Remove(lockPath)
-				return syncErr
+				return "", syncErr
 			}
 			if closeErr := f.Close(); closeErr != nil {
 				_ = os.Remove(lockPath)
-				return closeErr
+				return "", closeErr
 			}
-			return nil
+			return owner, nil
 		}
 		if !errors.Is(err, os.ErrExist) {
-			return err
+			return "", err
 		}
 		stale, checkErr := isLockFileStale(lockPath, now)
 		if errors.Is(checkErr, os.ErrNotExist) {
 			continue
 		}
+		if checkErr != nil {
+			return "", checkErr
+		}
 		if !stale {
-			return errors.New(lockedAuthFlowMsg)
+			return "", errors.New(lockedAuthFlowMsg)
 		}
 		zap.S().Warnf("Removing stale authorization lock file: %s", lockPath)
 		if rmErr := os.Remove(lockPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			return rmErr
+			return "", rmErr
 		}
 	}
-	return errors.New(lockedAuthFlowMsg)
+	return "", errors.New(lockedAuthFlowMsg)
 }
 
 func isLockFileStale(lockPath string, now time.Time) (bool, error) {

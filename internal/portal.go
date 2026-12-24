@@ -126,6 +126,15 @@ func ResolvePortal(cfg AppConfig, opts PortalResolveOptions) (PortalContext, err
 		resolved = true
 	}
 
+	// 1b. Complete CLI overrides without explicit --portal resolve directly as an unnamed portal.
+	if !resolved && strings.TrimSpace(opts.StartURLOverride) != "" && strings.TrimSpace(opts.RegionOverride) != "" {
+		return PortalContext{
+			Name:     "",
+			StartURL: opts.StartURLOverride,
+			Region:   opts.RegionOverride,
+		}, nil
+	}
+
 	// 2. Persisted active portal.
 	if !resolved {
 		active, err := ReadActivePortal(opts.ConfigPath)
@@ -195,13 +204,25 @@ func ResolvePortal(cfg AppConfig, opts PortalResolveOptions) (PortalContext, err
 		}
 	}
 
+	effectiveStartURL := ctx.StartURL
+	effectiveRegion := ctx.Region
+	if effectiveRegion == "" {
+		effectiveRegion = cfg.Region
+	}
+
 	if opts.StartURLOverride != "" {
+		if opts.StartURLOverride != effectiveStartURL {
+			ctx.Name = ""
+		}
 		ctx.StartURL = opts.StartURLOverride
 	}
 	if opts.RegionOverride != "" {
+		if opts.RegionOverride != effectiveRegion {
+			ctx.Name = ""
+		}
 		ctx.Region = opts.RegionOverride
-	} else if ctx.Region == "" {
-		ctx.Region = cfg.Region
+	} else {
+		ctx.Region = effectiveRegion
 	}
 
 	if strings.TrimSpace(ctx.StartURL) == "" {

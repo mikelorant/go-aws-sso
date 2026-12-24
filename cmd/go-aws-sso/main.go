@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -249,7 +248,7 @@ func buildApp() *cli.App {
 				LoadRuntimeConfig(context.Bool("headless"))
 				applyForceFlagForPortal(context.Bool("force"), portal, flagString(context, "config-path"))
 				oidcApi, ssoApi := InitClients(portal.Region)
-				RefreshCredentialsForPortal(
+				return RefreshCredentialsForPortalWithOptions(
 					oidcApi,
 					ssoApi,
 					Time{},
@@ -257,9 +256,9 @@ func buildApp() *cli.App {
 					flagString(context, "profile"),
 					flagString(context, "config-path"),
 					context.Bool("persist"),
+					isInteractive(context),
 					Prompter{},
 				)
-				return nil
 			},
 			Before: readConfigFile(yamlBackedFlags),
 			Flags:  append(append([]cli.Flag{}, initialFlags...), portalFlag),
@@ -882,7 +881,7 @@ func applyForceFlagForPortal(force bool, portal PortalContext, configPath string
 		}
 		zap.S().Infof("Removed temporary access token for portal %s", display)
 	}
-	lockPath := filepath.Join(os.TempDir(), fmt.Sprintf("go-aws-sso-%s.lock", PortalCacheKey(portal.StartURL, portal.Region)))
+	lockPath := PortalLockFilePath(portal.StartURL, portal.Region)
 	if err := os.Remove(lockPath); err != nil {
 		zap.S().Debugf("Nothing to do, no temporary lock file found")
 	} else {
@@ -891,10 +890,6 @@ func applyForceFlagForPortal(force bool, portal PortalContext, configPath string
 }
 
 func initializeLogger(context *cli.Context) {
-	if context.Bool("quiet") {
-		zap.ReplaceGlobals(zap.NewNop())
-		return
-	}
 	config := zap.NewProductionEncoderConfig()
 	config.EncodeTime = zapcore.TimeEncoderOfLayout("2006-01-02 15:04:05")
 
@@ -902,14 +897,24 @@ func initializeLogger(context *cli.Context) {
 	config.EncodeLevel = zapcore.CapitalColorLevelEncoder
 	logLevel := zapcore.InfoLevel
 
-	stdOut := zapcore.Lock(os.Stdout)
 	stdErr := zapcore.Lock(os.Stderr)
+	encoder := zapcore.NewConsoleEncoder(config)
+
+	if context.Bool("quiet") {
+		core := zapcore.NewCore(encoder, stdErr, zapcore.ErrorLevel)
+		logger := zap.New(core, zap.ErrorOutput(stdErr))
+		zap.ReplaceGlobals(logger)
+		return
+	}
+
+	stdOut := zapcore.Lock(os.Stdout)
 
 	var options []zap.Option
 	if context.Bool("debug") {
 		logLevel = zapcore.DebugLevel
 		config.EncodeCaller = zapcore.ShortCallerEncoder
 		config.CallerKey = "callerKey"
+		encoder = zapcore.NewConsoleEncoder(config)
 		options = append(options, zap.WithCaller(true))
 		options = append(options, zap.AddStacktrace(zap.ErrorLevel))
 	}
@@ -922,7 +927,6 @@ func initializeLogger(context *cli.Context) {
 		return lvl == zapcore.ErrorLevel || lvl == zapcore.FatalLevel
 	})
 
-	encoder := zapcore.NewConsoleEncoder(config)
 	core := zapcore.NewTee(
 		zapcore.NewCore(encoder, stdOut, infoLevel),
 		zapcore.NewCore(encoder, stdErr, errorFatalLevel))

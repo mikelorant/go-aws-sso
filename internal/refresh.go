@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws/awserr"
@@ -20,6 +21,8 @@ type LastUsageInformation struct {
 	AccountId   string `json:"account_id"`
 	AccountName string `json:"account_name"`
 	Role        string `json:"role"`
+	StartURL    string `json:"start_url,omitempty"`
+	Region      string `json:"region,omitempty"`
 }
 
 func RefreshCredentials(oidcClient ssooidciface.SSOOIDCAPI, ssoClient ssoiface.SSOAPI, context *cli.Context) {
@@ -44,6 +47,12 @@ func RefreshCredentials(oidcClient ssooidciface.SSOOIDCAPI, ssoClient ssoiface.S
 // RefreshCredentialsForPortal refreshes credentials for the resolved portal using
 // portal-scoped last-usage state (falling back to the legacy last-usage file when absent).
 func RefreshCredentialsForPortal(oidcClient ssooidciface.SSOOIDCAPI, ssoClient ssoiface.SSOAPI, timer Timer, portal PortalContext, profile, configPath string, persist bool, prompter Prompt) {
+	check(RefreshCredentialsForPortalWithOptions(oidcClient, ssoClient, timer, portal, profile, configPath, persist, true, prompter))
+}
+
+// RefreshCredentialsForPortalWithOptions refreshes credentials for the resolved portal.
+// When last-usage is missing and interactive is false, it returns an error instead of prompting.
+func RefreshCredentialsForPortalWithOptions(oidcClient ssooidciface.SSOOIDCAPI, ssoClient ssoiface.SSOAPI, timer Timer, portal PortalContext, profile, configPath string, persist bool, interactive bool, prompter Prompt) error {
 	if timer == nil {
 		timer = Time{}
 	}
@@ -61,6 +70,13 @@ func RefreshCredentialsForPortal(oidcClient ssooidciface.SSOOIDCAPI, ssoClient s
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			check(err)
+		}
+		if !interactive {
+			display := portal.Name
+			if display == "" {
+				display = portal.StartURL
+			}
+			return fmt.Errorf("no saved last-usage found for portal %s; run `go-aws-sso refresh` interactively or use `go-aws-sso assume`", display)
 		}
 		zap.S().Info("Nothing to refresh yet")
 		accountInfo, awsErr := RetrieveAccountInfo(*clientInformation, ssoClient, prompter)
@@ -101,6 +117,7 @@ func RefreshCredentialsForPortal(oidcClient ssooidciface.SSOOIDCAPI, ssoClient s
 	zap.S().Infof("Successful retrieved credentials for account: %s", accountId)
 	zap.S().Infof("Assumed role: %s", roleName)
 	zap.S().Infof("Credentials expire at: %s\n", time.Unix(*roleCredentials.RoleCredentials.Expiration/1000, 0))
+	return nil
 }
 
 func renewPortalClientCreds(oidcClient ssooidciface.SSOOIDCAPI, timer Timer, portal PortalContext, configPath string) *ClientInformation {
@@ -128,6 +145,8 @@ func SaveUsageInformationForPortal(portal PortalContext, configPath string, acco
 		AccountId:   accountId,
 		AccountName: accountName,
 		Role:        role,
+		StartURL:    strings.TrimSpace(portal.StartURL),
+		Region:      strings.TrimSpace(portal.Region),
 	}
 	WriteStructToFile(usageInformation, target)
 }
@@ -152,7 +171,43 @@ func readUsageInformationForPortal(portal PortalContext, configPath string) (*La
 	if legacyPath == primaryPath {
 		return nil, err
 	}
-	return readUsageInformationFile(legacyPath)
+	legacyUsage, legacyErr := readUsageInformationFile(legacyPath)
+	if legacyErr != nil {
+		return nil, legacyErr
+	}
+	if !legacyUsageMatchesPortal(legacyUsage, portal, configPath) {
+		return nil, os.ErrNotExist
+	}
+	return legacyUsage, nil
+}
+
+func legacyUsageMatchesPortal(usage *LastUsageInformation, portal PortalContext, configPath string) bool {
+	expStart := strings.TrimSpace(portal.StartURL)
+	expRegion := strings.TrimSpace(portal.Region)
+	gotStart := strings.TrimSpace(usage.StartURL)
+	gotRegion := strings.TrimSpace(usage.Region)
+
+	if gotStart != "" || gotRegion != "" {
+		if gotStart != "" && gotStart != expStart {
+			zap.S().Debugf("Skipping legacy last-usage for portal %s (region=%s): start_url mismatch (%q)", expStart, expRegion, gotStart)
+			return false
+		}
+		if gotRegion != "" && expRegion != "" && gotRegion != expRegion {
+			zap.S().Debugf("Skipping legacy last-usage for portal %s (region=%s): region mismatch (%q)", expStart, expRegion, gotRegion)
+			return false
+		}
+		if gotStart == expStart {
+			return true
+		}
+	}
+
+	legacyTokenPath := ClientInfoFileDestination(portal.StartURL, configPath, "access-token")
+	info, status, readErr := ReadCachedClientInformation(legacyTokenPath, expStart, expRegion)
+	if (status != CacheStatusValid && status != CacheStatusExpired) || info == nil || strings.TrimSpace(info.StartUrl) == "" {
+		zap.S().Debugf("Skipping legacy last-usage for portal %s (region=%s): legacy access-token %s status=%s err=%v", expStart, expRegion, legacyTokenPath, status, readErr)
+		return false
+	}
+	return true
 }
 
 func readUsageInformationFile(path string) (*LastUsageInformation, error) {

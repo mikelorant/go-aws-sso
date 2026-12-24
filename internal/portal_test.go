@@ -469,7 +469,45 @@ func TestResolvePortalPrecedence(t *testing.T) {
 		}
 	})
 
-	t.Run("flag overrides apply on top of resolved portal", func(t *testing.T) {
+	t.Run("complete CLI overrides resolve directly in multi-portal config", func(t *testing.T) {
+		configPath := filepath.Join(t.TempDir(), "config.yml")
+		got, err := ResolvePortal(multiCfg, PortalResolveOptions{
+			ConfigPath:       configPath,
+			StartURLOverride: "https://override.awsapps.com/start",
+			RegionOverride:   "us-west-2",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := PortalContext{
+			Name:     "",
+			StartURL: "https://override.awsapps.com/start",
+			Region:   "us-west-2",
+		}
+		if got != want {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+
+		// Also takes precedence over active/default without --portal.
+		cfgWithDefault := multiCfg
+		cfgWithDefault.DefaultPortal = "nine"
+		if err := WriteActivePortal(configPath, "streamco"); err != nil {
+			t.Fatal(err)
+		}
+		gotWithDefault, err := ResolvePortal(cfgWithDefault, PortalResolveOptions{
+			ConfigPath:       configPath,
+			StartURLOverride: "https://override.awsapps.com/start",
+			RegionOverride:   "us-west-2",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error with active/default portal: %v", err)
+		}
+		if gotWithDefault != want {
+			t.Fatalf("got %+v, want %+v", gotWithDefault, want)
+		}
+	})
+
+	t.Run("flag overrides clear portal name when identity differs", func(t *testing.T) {
 		configPath := filepath.Join(t.TempDir(), "config.yml")
 		got, err := ResolvePortal(multiCfg, PortalResolveOptions{
 			ExplicitPortal:   "streamco",
@@ -481,12 +519,37 @@ func TestResolvePortalPrecedence(t *testing.T) {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		want := PortalContext{
-			Name:     "streamco",
+			Name:     "",
 			StartURL: "https://custom.awsapps.com/start",
 			Region:   "ap-northeast-1",
 		}
 		if got != want {
 			t.Fatalf("got %+v, want %+v", got, want)
+		}
+
+		gotRegionMismatch, err := ResolvePortal(multiCfg, PortalResolveOptions{
+			ExplicitPortal: "streamco",
+			RegionOverride: "ap-northeast-1",
+			ConfigPath:     configPath,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if gotRegionMismatch.Name != "" || gotRegionMismatch.Region != "ap-northeast-1" {
+			t.Fatalf("expected cleared name on region override mismatch, got %+v", gotRegionMismatch)
+		}
+
+		gotMatching, err := ResolvePortal(multiCfg, PortalResolveOptions{
+			ExplicitPortal:   "streamco",
+			StartURLOverride: multiCfg.Portals["streamco"].StartURL,
+			RegionOverride:   multiCfg.Portals["streamco"].Region,
+			ConfigPath:       configPath,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if gotMatching.Name != "streamco" {
+			t.Fatalf("expected matching overrides to keep portal name, got %+v", gotMatching)
 		}
 	})
 

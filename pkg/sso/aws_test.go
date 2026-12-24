@@ -331,41 +331,70 @@ func TestPortalScopedLocking(t *testing.T) {
 	portalB := "https://portal-b.awsapps.com/start"
 	region := "ap-southeast-2"
 
-	lockA := portalLockFilePath(portalA, region)
-	lockB := portalLockFilePath(portalB, region)
+	lockA := PortalLockFilePath(portalA, region)
+	lockB := PortalLockFilePath(portalB, region)
 
-	if err := acquireLockFile(lockA, now); err != nil {
+	ownerA, err := acquireLockFile(lockA, now)
+	if err != nil {
 		t.Fatalf("acquire portal A lock failed: %v", err)
 	}
 	// Independent portal must not be blocked.
-	if err := acquireLockFile(lockB, now); err != nil {
+	ownerB, err := acquireLockFile(lockB, now)
+	if err != nil {
 		t.Fatalf("expected portal B lock to succeed while portal A is locked, got: %v", err)
 	}
-	releaseLockFile(lockB)
+	releaseLockFile(lockB, ownerB)
 
-	// Same portal must be blocked while fresh.
-	if err := acquireLockFile(lockA, now.Add(30*time.Second)); err == nil {
+	// Same portal must be blocked while fresh (including at 2 minutes under 3-minute stale window).
+	if _, err := acquireLockFile(lockA, now.Add(2*time.Minute)); err == nil {
 		t.Fatalf("expected portal A lock to block while fresh")
 	}
 
-	// Stale lock (older than 1 minute) must be cleared and re-acquired.
-	if err := acquireLockFile(lockA, now.Add(2*time.Minute)); err != nil {
+	// Stale lock (older than 3 minutes) must be cleared and re-acquired.
+	ownerA2, err := acquireLockFile(lockA, now.Add(4*time.Minute))
+	if err != nil {
 		t.Fatalf("expected stale lock to be cleared and re-acquired, got: %v", err)
 	}
-	releaseLockFile(lockA)
+	if ownerA2 == ownerA {
+		t.Fatalf("expected distinct owner token after stale lock reclamation")
+	}
+	// Previous owner must not delete the new owner's active lock.
+	releaseLockFile(lockA, ownerA)
+	if _, err := os.Stat(lockA); err != nil {
+		t.Fatalf("expected stale owner release not to remove active lock: %v", err)
+	}
+	releaseLockFile(lockA, ownerA2)
+	if _, err := os.Stat(lockA); !os.IsNotExist(err) {
+		t.Fatalf("expected current owner release to remove lock, statErr=%v", err)
+	}
 
 	// Corrupt lock file with old ModTime should also be cleared and re-acquired.
 	if err := os.WriteFile(lockA, []byte("{corrupt"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	oldMod := now.Add(-2 * time.Minute)
+	oldMod := now.Add(-4 * time.Minute)
 	if err := os.Chtimes(lockA, oldMod, oldMod); err != nil {
 		t.Fatal(err)
 	}
-	if err := acquireLockFile(lockA, now); err != nil {
+	ownerCorrupt, err := acquireLockFile(lockA, now)
+	if err != nil {
 		t.Fatalf("expected stale corrupt lock to be cleared, got: %v", err)
 	}
-	releaseLockFile(lockA)
+	releaseLockFile(lockA, ownerCorrupt)
+
+	// Non-NotExist error when reading an existing lock path must be returned instead of lockedAuthFlowMsg.
+	dirLock := PortalLockFilePath("https://portal-err-lock.awsapps.com/start", region)
+	if err := os.Mkdir(dirLock, 0700); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(dirLock)
+	_, err = acquireLockFile(dirLock, now)
+	if err == nil {
+		t.Fatal("expected error when lock path is unreadable")
+	}
+	if strings.Contains(err.Error(), lockedAuthFlowMsg) {
+		t.Fatalf("expected underlying read/stat error, got active lock message: %v", err)
+	}
 }
 
 func TestProcessClientInformationForPortalDiagnosticsAndRecovery(t *testing.T) {
@@ -426,7 +455,7 @@ func TestProcessClientInformationForPortalDiagnosticsAndRecovery(t *testing.T) {
 	}
 
 	// Lock must be released after completion.
-	if _, statErr := os.Stat(portalLockFilePath(startURL, region)); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(PortalLockFilePath(startURL, region)); !os.IsNotExist(statErr) {
 		t.Errorf("expected lock file to be released, statErr=%v", statErr)
 	}
 
@@ -490,7 +519,7 @@ func TestProcessClientInformationForPortalReleasesLockOnError(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error from processClientInformationForPortal")
 	}
-	if _, statErr := os.Stat(portalLockFilePath(startURL, region)); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(PortalLockFilePath(startURL, region)); !os.IsNotExist(statErr) {
 		t.Errorf("expected portal lock to be released on error, statErr=%v", statErr)
 	}
 }

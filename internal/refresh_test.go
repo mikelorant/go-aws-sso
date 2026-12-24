@@ -218,47 +218,185 @@ func TestRefreshCredentialsForPortal_IsolatesLastUsageBetweenPortals(t *testing.
 }
 
 func TestRefreshCredentialsForPortal_LegacyLastUsageFallback(t *testing.T) {
+	t.Run("reuses true legacy last-usage when matching legacy access-token exists", func(t *testing.T) {
+		configPath := setupRefreshTestEnv(t)
+		timer := fixedTimer{now: time.Now()}
+
+		nine := PortalContext{
+			Name:     "nine",
+			StartURL: "https://nine.awsapps.com/start",
+			Region:   "ap-southeast-2",
+		}
+
+		writePortalTokenCache(t, nine, "nine-token")
+		legacyTokenPath := ClientInfoFileDestination(nine.StartURL, configPath, "access-token")
+		WriteStructToFile(ClientInformation{
+			StartUrl:             nine.StartURL,
+			Region:               nine.Region,
+			AccessToken:          "legacy-nine-token",
+			AccessTokenExpiresAt: timer.Now().Add(-time.Hour), // expired still confirms same identity
+		}, legacyTokenPath)
+
+		primaryUsagePath := PortalCacheFileDestination(nine.StartURL, nine.Region, "last-usage")
+		if _, err := os.Stat(primaryUsagePath); !os.IsNotExist(err) {
+			t.Fatalf("expected portal-scoped last-usage %s not to exist yet, err=%v", primaryUsagePath, err)
+		}
+
+		legacyUsagePath := ClientInfoFileDestination(nine.StartURL, configPath, "last-usage")
+		WriteStructToFile(LastUsageInformation{
+			AccountId:   "333333333333",
+			AccountName: "legacy-account",
+			Role:        "LegacyRole",
+		}, legacyUsagePath)
+
+		ssoClient := &recordingSSOClient{
+			roleCredsFunc: func(in *sso.GetRoleCredentialsInput) (*sso.GetRoleCredentialsOutput, error) {
+				return dummyRoleCredentialsOutput("AKIA-LEGACY"), nil
+			},
+		}
+
+		RefreshCredentialsForPortal(newTestOIDCClient("unused-token"), ssoClient, timer, nine, "legacy-profile", configPath, true, staticSelector{})
+
+		if len(ssoClient.listAccountCalls) != 0 {
+			t.Errorf("expected no ListAccounts call when legacy last-usage matches, got %d", len(ssoClient.listAccountCalls))
+		}
+		if len(ssoClient.roleCredsCalls) != 1 {
+			t.Fatalf("expected 1 GetRoleCredentials call, got %d", len(ssoClient.roleCredsCalls))
+		}
+		got := ssoClient.roleCredsCalls[0]
+		if aws.StringValue(got.AccountId) != "333333333333" || aws.StringValue(got.RoleName) != "LegacyRole" {
+			t.Errorf("expected legacy account/role (333333333333, LegacyRole), got (%s, %s)",
+				aws.StringValue(got.AccountId), aws.StringValue(got.RoleName))
+		}
+	})
+
+	t.Run("reuses legacy last-usage with matching recorded identity", func(t *testing.T) {
+		configPath := setupRefreshTestEnv(t)
+		nine := PortalContext{
+			Name:     "nine",
+			StartURL: "https://nine.awsapps.com/start",
+			Region:   "ap-southeast-2",
+		}
+		legacyUsagePath := ClientInfoFileDestination(nine.StartURL, configPath, "last-usage")
+		WriteStructToFile(LastUsageInformation{
+			AccountId:   "444444444444",
+			AccountName: "tagged-legacy",
+			Role:        "TaggedRole",
+			StartURL:    nine.StartURL,
+			Region:      nine.Region,
+		}, legacyUsagePath)
+
+		lui, err := readUsageInformationForPortal(nine, configPath)
+		if err != nil {
+			t.Fatalf("expected matching legacy last-usage to load, got error: %v", err)
+		}
+		if lui.AccountId != "444444444444" || lui.Role != "TaggedRole" {
+			t.Fatalf("unexpected last-usage: %+v", lui)
+		}
+	})
+
+	t.Run("rejects legacy last-usage when identity mismatches or legacy token missing", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			legacyUsage LastUsageInformation
+			writeToken  func(path string)
+		}{
+			{
+				name: "mismatched start_url",
+				legacyUsage: LastUsageInformation{
+					AccountId: "999999999999", Role: "OtherRole",
+					StartURL: "https://other.awsapps.com/start", Region: "ap-southeast-2",
+				},
+			},
+			{
+				name: "mismatched region",
+				legacyUsage: LastUsageInformation{
+					AccountId: "999999999999", Role: "OtherRole",
+					StartURL: "https://nine.awsapps.com/start", Region: "us-east-1",
+				},
+			},
+			{
+				name:        "untagged legacy without legacy access-token",
+				legacyUsage: LastUsageInformation{AccountId: "999999999999", Role: "OtherRole"},
+			},
+			{
+				name:        "untagged legacy with mismatched legacy access-token",
+				legacyUsage: LastUsageInformation{AccountId: "999999999999", Role: "OtherRole"},
+				writeToken: func(path string) {
+					WriteStructToFile(ClientInformation{
+						StartUrl: "https://other.awsapps.com/start",
+						Region:   "ap-southeast-2",
+					}, path)
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				configPath := setupRefreshTestEnv(t)
+				nine := PortalContext{
+					Name:     "nine",
+					StartURL: "https://nine.awsapps.com/start",
+					Region:   "ap-southeast-2",
+				}
+				WriteStructToFile(tc.legacyUsage, ClientInfoFileDestination(nine.StartURL, configPath, "last-usage"))
+				if tc.writeToken != nil {
+					tc.writeToken(ClientInfoFileDestination(nine.StartURL, configPath, "access-token"))
+				}
+				if lui, err := readUsageInformationForPortal(nine, configPath); err == nil {
+					t.Fatalf("expected legacy last-usage to be rejected, got %+v", lui)
+				} else if !os.IsNotExist(err) {
+					t.Fatalf("expected os.ErrNotExist, got %v", err)
+				}
+			})
+		}
+	})
+}
+
+type panicPrompt struct {
+	called bool
+}
+
+func (p *panicPrompt) Select(string, []string, func(string, int) bool) (int, string) {
+	p.called = true
+	panic("prompter.Select must not be called in non-interactive mode")
+}
+
+func (p *panicPrompt) Prompt(string, string) string {
+	p.called = true
+	panic("prompter.Prompt must not be called in non-interactive mode")
+}
+
+func TestRefreshCredentialsForPortalWithOptions_NonInteractiveMissingLastUsage(t *testing.T) {
 	configPath := setupRefreshTestEnv(t)
 	timer := fixedTimer{now: time.Now()}
-
-	nine := PortalContext{
+	portal := PortalContext{
 		Name:     "nine",
 		StartURL: "https://nine.awsapps.com/start",
 		Region:   "ap-southeast-2",
 	}
+	writePortalTokenCache(t, portal, "nine-token")
 
-	writePortalTokenCache(t, nine, "nine-token")
-
-	primaryUsagePath := PortalCacheFileDestination(nine.StartURL, nine.Region, "last-usage")
-	if _, err := os.Stat(primaryUsagePath); !os.IsNotExist(err) {
-		t.Fatalf("expected portal-scoped last-usage %s not to exist yet, err=%v", primaryUsagePath, err)
+	prompter := &panicPrompt{}
+	err := RefreshCredentialsForPortalWithOptions(
+		newTestOIDCClient("unused-token"),
+		&recordingSSOClient{},
+		timer,
+		portal,
+		"nine-profile",
+		configPath,
+		true,
+		false,
+		prompter,
+	)
+	if err == nil {
+		t.Fatal("expected error when last-usage is missing in non-interactive mode")
 	}
-
-	legacyUsagePath := ClientInfoFileDestination(nine.StartURL, configPath, "last-usage")
-	WriteStructToFile(LastUsageInformation{
-		AccountId:   "333333333333",
-		AccountName: "legacy-account",
-		Role:        "LegacyRole",
-	}, legacyUsagePath)
-
-	ssoClient := &recordingSSOClient{
-		roleCredsFunc: func(in *sso.GetRoleCredentialsInput) (*sso.GetRoleCredentialsOutput, error) {
-			return dummyRoleCredentialsOutput("AKIA-LEGACY"), nil
-		},
+	if prompter.called {
+		t.Fatal("expected prompter not to be called in non-interactive mode")
 	}
-
-	RefreshCredentialsForPortal(newTestOIDCClient("unused-token"), ssoClient, timer, nine, "legacy-profile", configPath, true, staticSelector{})
-
-	if len(ssoClient.listAccountCalls) != 0 {
-		t.Errorf("expected no ListAccounts call when legacy last-usage exists, got %d", len(ssoClient.listAccountCalls))
-	}
-	if len(ssoClient.roleCredsCalls) != 1 {
-		t.Fatalf("expected 1 GetRoleCredentials call, got %d", len(ssoClient.roleCredsCalls))
-	}
-	got := ssoClient.roleCredsCalls[0]
-	if aws.StringValue(got.AccountId) != "333333333333" || aws.StringValue(got.RoleName) != "LegacyRole" {
-		t.Errorf("expected legacy account/role (333333333333, LegacyRole), got (%s, %s)",
-			aws.StringValue(got.AccountId), aws.StringValue(got.RoleName))
+	if !strings.Contains(err.Error(), "assume") || !strings.Contains(err.Error(), "refresh") {
+		t.Errorf("expected actionable error message mentioning refresh and assume, got: %v", err)
 	}
 }
 
