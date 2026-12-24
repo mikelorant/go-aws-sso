@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -152,21 +153,33 @@ func buildApp() *cli.App {
 			Usage: "Manage configured SSO portals",
 			Subcommands: []*cli.Command{
 				{
-					Name:      "add",
-					Usage:     "Add a named SSO portal to the configuration",
-					ArgsUsage: "[name]",
+					Name:            "add",
+					Usage:           "Add a named SSO portal to the configuration",
+					ArgsUsage:       "[name]",
+					SkipFlagParsing: true,
 					Flags: append(append([]cli.Flag{}, configFlags...), &cli.BoolFlag{
 						Name:  "default",
 						Usage: "set this portal as the default-portal in config",
 					}),
 					Action: func(c *cli.Context) error {
+						opts, err := parsePortalSubcommandArgs(c.Args().Slice(), true)
+						if err != nil {
+							return err
+						}
+						if opts.showHelp {
+							return cli.ShowSubcommandHelp(c)
+						}
+						configPath := flagString(c, "config-path")
+						if opts.configPathSet {
+							configPath = opts.configPath
+						}
 						return portalAdd(
 							os.Stdout,
-							flagString(c, "config-path"),
-							c.Args().First(),
-							c.String("start-url"),
-							c.String("region"),
-							c.Bool("default"),
+							configPath,
+							opts.name,
+							opts.startURL,
+							opts.region,
+							opts.setDefault,
 							isInteractive(c),
 							Prompter{},
 						)
@@ -207,19 +220,31 @@ func buildApp() *cli.App {
 					},
 				},
 				{
-					Name:      "edit",
-					Usage:     "Edit a configured SSO portal",
-					ArgsUsage: "[name]",
-					Flags:     configFlags,
+					Name:            "edit",
+					Usage:           "Edit a configured SSO portal",
+					ArgsUsage:       "[name]",
+					SkipFlagParsing: true,
+					Flags:           configFlags,
 					Action: func(c *cli.Context) error {
+						opts, err := parsePortalSubcommandArgs(c.Args().Slice(), false)
+						if err != nil {
+							return err
+						}
+						if opts.showHelp {
+							return cli.ShowSubcommandHelp(c)
+						}
+						configPath := flagString(c, "config-path")
+						if opts.configPathSet {
+							configPath = opts.configPath
+						}
 						return portalEdit(
 							os.Stdout,
-							flagString(c, "config-path"),
-							c.Args().First(),
-							c.String("start-url"),
-							c.IsSet("start-url"),
-							c.String("region"),
-							c.IsSet("region"),
+							configPath,
+							opts.name,
+							opts.startURL,
+							opts.startURLSet,
+							opts.region,
+							opts.regionSet,
 							isInteractive(c),
 							Prompter{},
 						)
@@ -350,6 +375,103 @@ func buildApp() *cli.App {
 		Before:   readConfigFile(yamlBackedFlags),
 		Version:  version,
 	}
+}
+
+type portalCommandArgs struct {
+	name          string
+	startURL      string
+	startURLSet   bool
+	region        string
+	regionSet     bool
+	configPath    string
+	configPathSet bool
+	setDefault    bool
+	showHelp      bool
+}
+
+// parsePortalSubcommandArgs parses portal add/edit flags in any position relative
+// to the optional portal name so flags after <name> are not ignored by Go's flag package.
+func parsePortalSubcommandArgs(rawArgs []string, allowDefault bool) (portalCommandArgs, error) {
+	var parsed portalCommandArgs
+	var positionals []string
+	parseFlags := true
+
+	for i := 0; i < len(rawArgs); i++ {
+		arg := rawArgs[i]
+		if parseFlags && arg == "--" {
+			parseFlags = false
+			continue
+		}
+		if !parseFlags || !strings.HasPrefix(arg, "-") || arg == "-" {
+			positionals = append(positionals, arg)
+			continue
+		}
+
+		flagName, flagVal, hasEq := strings.Cut(arg, "=")
+		nextValue := func() (string, error) {
+			if hasEq {
+				return flagVal, nil
+			}
+			if i+1 >= len(rawArgs) {
+				return "", fmt.Errorf("flag %s requires a value", flagName)
+			}
+			i++
+			return rawArgs[i], nil
+		}
+
+		switch flagName {
+		case "-h", "--help":
+			if hasEq {
+				return portalCommandArgs{}, fmt.Errorf("flag %s does not take a value", flagName)
+			}
+			parsed.showHelp = true
+			return parsed, nil
+		case "--start-url", "-u":
+			val, err := nextValue()
+			if err != nil {
+				return portalCommandArgs{}, err
+			}
+			parsed.startURL = val
+			parsed.startURLSet = true
+		case "--region", "-r":
+			val, err := nextValue()
+			if err != nil {
+				return portalCommandArgs{}, err
+			}
+			parsed.region = val
+			parsed.regionSet = true
+		case "--config-path":
+			val, err := nextValue()
+			if err != nil {
+				return portalCommandArgs{}, err
+			}
+			parsed.configPath = val
+			parsed.configPathSet = true
+		case "--default":
+			if !allowDefault {
+				return portalCommandArgs{}, fmt.Errorf("unknown flag: %s", flagName)
+			}
+			if hasEq {
+				val, err := strconv.ParseBool(flagVal)
+				if err != nil {
+					return portalCommandArgs{}, fmt.Errorf("invalid boolean value %q for flag %s", flagVal, flagName)
+				}
+				parsed.setDefault = val
+			} else {
+				parsed.setDefault = true
+			}
+		default:
+			return portalCommandArgs{}, fmt.Errorf("unknown flag: %s", flagName)
+		}
+	}
+
+	if len(positionals) > 1 {
+		return portalCommandArgs{}, fmt.Errorf("unexpected extra argument(s): %s (expected at most 1 portal name)", strings.Join(positionals[1:], ", "))
+	}
+	if len(positionals) == 1 {
+		parsed.name = positionals[0]
+	}
+	return parsed, nil
 }
 
 func flagString(c *cli.Context, name string) string {

@@ -1028,3 +1028,212 @@ func TestRefreshForPortal_RetriesOn401AndIsolatesOtherPortals(t *testing.T) {
 		t.Fatalf("portal B cache was affected: %+v (err=%v)", infoB, err)
 	}
 }
+
+func TestPortalAddAndEditFlagOrder(t *testing.T) {
+	oldStdinTTY := stdinIsTerminal
+	oldStdoutTTY := stdoutIsTerminal
+	stdinIsTerminal = func() bool { return true }
+	stdoutIsTerminal = func() bool { return true }
+	defer func() {
+		stdinIsTerminal = oldStdinTTY
+		stdoutIsTerminal = oldStdoutTTY
+	}()
+
+	addCases := []struct {
+		name        string
+		args        func(configPath string) []string
+		wantDefault string
+		wantURL     string
+		wantRegion  string
+	}{
+		{
+			name: "flags after name",
+			args: func(configPath string) []string {
+				return []string{"go-aws-sso", "--config-path", configPath, "portal", "add", "blah", "--start-url", "https://www.example.com", "--region", "ap-southeast-2"}
+			},
+			wantURL:    "https://www.example.com",
+			wantRegion: "ap-southeast-2",
+		},
+		{
+			name: "equals syntax and default after name",
+			args: func(configPath string) []string {
+				return []string{"go-aws-sso", "--config-path", configPath, "portal", "add", "blah", "--start-url=https://www.example.com", "--region=ap-southeast-2", "--default"}
+			},
+			wantDefault: "blah",
+			wantURL:     "https://www.example.com",
+			wantRegion:  "ap-southeast-2",
+		},
+		{
+			name: "short flags after name",
+			args: func(configPath string) []string {
+				return []string{"go-aws-sso", "--config-path", configPath, "portal", "add", "blah", "-u", "https://www.example.com", "-r", "ap-southeast-2"}
+			},
+			wantURL:    "https://www.example.com",
+			wantRegion: "ap-southeast-2",
+		},
+		{
+			name: "flags before name",
+			args: func(configPath string) []string {
+				return []string{"go-aws-sso", "--config-path", configPath, "portal", "add", "--start-url", "https://www.example.com", "--region", "ap-southeast-2", "blah"}
+			},
+			wantURL:    "https://www.example.com",
+			wantRegion: "ap-southeast-2",
+		},
+		{
+			name: "flags before double-dash name",
+			args: func(configPath string) []string {
+				return []string{"go-aws-sso", "portal", "add", "--config-path", configPath, "-u=https://www.example.com", "-r=ap-southeast-2", "--default=true", "--", "blah"}
+			},
+			wantDefault: "blah",
+			wantURL:     "https://www.example.com",
+			wantRegion:  "ap-southeast-2",
+		},
+	}
+
+	for _, tt := range addCases {
+		t.Run("add/"+tt.name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.yml")
+			app := buildApp()
+			if err := app.Run(tt.args(configPath)); err != nil {
+				t.Fatalf("app.Run failed: %v", err)
+			}
+			cfg, err := ReadAppConfig(configPath)
+			if err != nil {
+				t.Fatalf("ReadAppConfig failed: %v", err)
+			}
+			got, ok := cfg.Portals["blah"]
+			if !ok {
+				t.Fatalf("expected portal %q in config, got %+v", "blah", cfg.Portals)
+			}
+			if got.StartURL != tt.wantURL || got.Region != tt.wantRegion {
+				t.Errorf("portal = %+v, want {StartURL:%s Region:%s}", got, tt.wantURL, tt.wantRegion)
+			}
+			if cfg.DefaultPortal != tt.wantDefault {
+				t.Errorf("DefaultPortal = %q, want %q", cfg.DefaultPortal, tt.wantDefault)
+			}
+		})
+	}
+
+	t.Run("edit/region after name", func(t *testing.T) {
+		oldStdin := stdinIsTerminal
+		stdinIsTerminal = func() bool { return false }
+		defer func() { stdinIsTerminal = oldStdin }()
+
+		configPath := filepath.Join(t.TempDir(), "config.yml")
+		if err := WriteAppConfig(configPath, AppConfig{
+			Portals: map[string]PortalConfig{
+				"blah": {StartURL: "https://www.example.com", Region: "ap-southeast-2"},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		app := buildApp()
+		args := []string{"go-aws-sso", "--config-path", configPath, "portal", "edit", "blah", "--region", "eu-west-1"}
+		if err := app.Run(args); err != nil {
+			t.Fatalf("app.Run failed: %v", err)
+		}
+		cfg, err := ReadAppConfig(configPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := cfg.Portals["blah"]
+		if got.StartURL != "https://www.example.com" || got.Region != "eu-west-1" {
+			t.Errorf("edited portal = %+v, want {StartURL:https://www.example.com Region:eu-west-1}", got)
+		}
+	})
+
+	t.Run("edit/config-path and short flags after name", func(t *testing.T) {
+		configPath := filepath.Join(t.TempDir(), "config.yml")
+		if err := WriteAppConfig(configPath, AppConfig{
+			Portals: map[string]PortalConfig{
+				"blah": {StartURL: "https://www.example.com", Region: "ap-southeast-2"},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		app := buildApp()
+		args := []string{"go-aws-sso", "portal", "edit", "blah", "--config-path", configPath, "-u", "https://updated.example.com", "-r=us-west-2"}
+		if err := app.Run(args); err != nil {
+			t.Fatalf("app.Run failed: %v", err)
+		}
+		cfg, err := ReadAppConfig(configPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := cfg.Portals["blah"]
+		if got.StartURL != "https://updated.example.com" || got.Region != "us-west-2" {
+			t.Errorf("edited portal = %+v, want {StartURL:https://updated.example.com Region:us-west-2}", got)
+		}
+	})
+
+	errCases := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{
+			name:    "add extra positional arg",
+			args:    []string{"go-aws-sso", "portal", "add", "blah", "extra", "--start-url", "https://www.example.com"},
+			wantErr: "unexpected extra argument",
+		},
+		{
+			name:    "edit extra positional arg after double-dash",
+			args:    []string{"go-aws-sso", "portal", "edit", "blah", "--", "--region", "eu-west-1"},
+			wantErr: "unexpected extra argument",
+		},
+		{
+			name:    "add unknown flag after name",
+			args:    []string{"go-aws-sso", "portal", "add", "blah", "--start-ur", "https://www.example.com"},
+			wantErr: "unknown flag: --start-ur",
+		},
+		{
+			name:    "edit unknown flag default",
+			args:    []string{"go-aws-sso", "portal", "edit", "blah", "--default"},
+			wantErr: "unknown flag: --default",
+		},
+		{
+			name:    "add missing flag value",
+			args:    []string{"go-aws-sso", "portal", "add", "blah", "--region"},
+			wantErr: "requires a value",
+		},
+		{
+			name:    "add invalid default boolean",
+			args:    []string{"go-aws-sso", "portal", "add", "blah", "--default=maybe"},
+			wantErr: "invalid boolean value",
+		},
+	}
+
+	for _, tt := range errCases {
+		t.Run("error/"+tt.name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.yml")
+			args := append([]string{tt.args[0], "--config-path", configPath}, tt.args[1:]...)
+			app := buildApp()
+			err := app.Run(args)
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tt.wantErr)
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("error = %q, want substring %q", err.Error(), tt.wantErr)
+			}
+		})
+	}
+
+	for _, sub := range []string{"add", "edit"} {
+		t.Run("help/"+sub, func(t *testing.T) {
+			var buf bytes.Buffer
+			app := buildApp()
+			app.Writer = &buf
+			if err := app.Run([]string{"go-aws-sso", "portal", sub, "--help"}); err != nil {
+				t.Fatalf("portal %s --help failed: %v", sub, err)
+			}
+			out := buf.String()
+			for _, want := range []string{"portal " + sub, "--start-url", "--region"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("portal %s --help missing %q in:\n%s", sub, want, out)
+				}
+			}
+		})
+	}
+}
