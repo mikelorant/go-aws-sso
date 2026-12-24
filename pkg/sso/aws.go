@@ -421,17 +421,23 @@ func startDeviceAuthorization(oidc ssooidciface.SSOOIDCAPI, rco *ssooidc.Registe
 }
 
 func openUrlInBrowser(url string) {
-	var err error
+	if err := OpenURLInBrowser(url); err != nil {
+		zap.S().Error(err)
+	}
+}
 
+// OpenURLInBrowser opens the provided URL using BROWSER if set, or the OS default handler.
+// Returned errors intentionally omit the URL so callers can log them safely even for federated signin URLs.
+func OpenURLInBrowser(url string) error {
 	if env, ok := os.LookupEnv("BROWSER"); ok {
 		zap.S().Debugf("using BROWSER environment variable: %s", env)
-		err = exec.Command(env, url).Start()
-		if err != nil {
-			zap.S().Fatalf("error while opening browser: %s", err)
+		if err := exec.Command(env, url).Start(); err != nil {
+			return fmt.Errorf("error while opening browser: %w", err)
 		}
-		return
+		return nil
 	}
 
+	var err error
 	osName := determineOsName()
 	switch osName {
 	case "linux":
@@ -443,11 +449,9 @@ func openUrlInBrowser(url string) {
 	case "wsl":
 		err = exec.Command("wslview", url).Start()
 	default:
-		err = fmt.Errorf("could not open %s - unsupported platform. Please open the URL manually or use the BROWSER environment variable to point to your browser", url)
+		err = errors.New("could not open URL - unsupported platform. Please open the URL manually or use the BROWSER environment variable to point to your browser")
 	}
-	if err != nil {
-		zap.S().Error(err)
-	}
+	return err
 }
 
 func determineOsName() string {

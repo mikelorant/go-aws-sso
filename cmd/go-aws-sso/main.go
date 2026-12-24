@@ -318,6 +318,77 @@ func buildApp() *cli.App {
 			Before: readConfigFile(assumeYamlFlags),
 			Flags:  append(append([]cli.Flag{}, initialFlags...), assumeExtraFlags...),
 		},
+		{
+			Name:            "console",
+			Usage:           "Open the AWS Management Console in your web browser",
+			ArgsUsage:       "[service]",
+			SkipFlagParsing: true,
+			Flags: []cli.Flag{
+				&cli.StringFlag{
+					Name:    "profile",
+					Aliases: []string{"p"},
+					Usage:   "AWS profile to use (defaults to AWS_PROFILE or the AWS SDK default credential chain)",
+				},
+				&cli.StringFlag{
+					Name:    "region",
+					Aliases: []string{"r"},
+					Usage:   "set / override the AWS region",
+				},
+				&cli.BoolFlag{
+					Name:  "print",
+					Usage: "print the console URL instead of opening a browser",
+				},
+				&cli.BoolFlag{
+					Name:  "logout",
+					Usage: "open or print the AWS console logout URL",
+				},
+				&cli.BoolFlag{
+					Name:  "headless",
+					Usage: "print the console URL without opening it in a browser",
+				},
+				&cli.BoolFlag{
+					Name:  "debug",
+					Usage: "enables debug logging",
+				},
+			},
+			Action: func(c *cli.Context) error {
+				parsed, err := parseConsoleArgs(c.Args().Slice())
+				if err != nil {
+					return err
+				}
+				if parsed.showHelp {
+					return cli.ShowSubcommandHelp(c)
+				}
+
+				debug := parsed.debug || c.Bool("debug")
+				headless := parsed.headless || c.Bool("headless")
+				initializeLoggerWithOptions(debug, c.Bool("quiet"))
+				LoadRuntimeConfig(headless)
+
+				region := parsed.region
+				if !parsed.regionSet {
+					region = flagString(c, "region")
+				}
+				profile := ""
+				if parsed.profileSet {
+					profile = parsed.profile
+				} else if flagIsSet(c, "profile") {
+					profile = flagString(c, "profile")
+				}
+
+				out := io.Writer(os.Stdout)
+				if c.App != nil && c.App.Writer != nil {
+					out = c.App.Writer
+				}
+				return OpenConsole(out, ConsoleOptions{
+					Service:   parsed.service,
+					Region:    region,
+					Profile:   profile,
+					PrintOnly: parsed.printOnly,
+					Logout:    parsed.logout,
+				}, OpenURLInBrowser)
+			},
+		},
 	}
 
 	return &cli.App{
@@ -494,6 +565,130 @@ func parsePortalSubcommandArgs(rawArgs []string, allowDefault bool) (portalComma
 		parsed.name = positionals[0]
 	}
 	return parsed, nil
+}
+
+type consoleCommandArgs struct {
+	service    string
+	profile    string
+	profileSet bool
+	region     string
+	regionSet  bool
+	printOnly  bool
+	logout     bool
+	headless   bool
+	debug      bool
+	showHelp   bool
+}
+
+// parseConsoleArgs parses console flags in any position relative to the optional
+// service argument so invocations like "go-aws-sso console ec2 --print" work.
+func parseConsoleArgs(rawArgs []string) (consoleCommandArgs, error) {
+	var parsed consoleCommandArgs
+	var positionals []string
+	parseFlags := true
+
+	for i := 0; i < len(rawArgs); i++ {
+		arg := rawArgs[i]
+		if parseFlags && arg == "--" {
+			parseFlags = false
+			continue
+		}
+		if !parseFlags || !strings.HasPrefix(arg, "-") || arg == "-" {
+			positionals = append(positionals, arg)
+			continue
+		}
+
+		flagName, flagVal, hasEq := strings.Cut(arg, "=")
+		nextValue := func() (string, error) {
+			if hasEq {
+				return flagVal, nil
+			}
+			if i+1 >= len(rawArgs) {
+				return "", fmt.Errorf("flag %s requires a value", flagName)
+			}
+			i++
+			return rawArgs[i], nil
+		}
+		parseBoolFlag := func() (bool, error) {
+			if !hasEq {
+				return true, nil
+			}
+			val, err := strconv.ParseBool(flagVal)
+			if err != nil {
+				return false, fmt.Errorf("invalid boolean value %q for flag %s", flagVal, flagName)
+			}
+			return val, nil
+		}
+
+		switch flagName {
+		case "-h", "--help":
+			if hasEq {
+				return consoleCommandArgs{}, fmt.Errorf("flag %s does not take a value", flagName)
+			}
+			parsed.showHelp = true
+			return parsed, nil
+		case "--profile", "-p":
+			val, err := nextValue()
+			if err != nil {
+				return consoleCommandArgs{}, err
+			}
+			parsed.profile = val
+			parsed.profileSet = true
+		case "--region", "-r":
+			val, err := nextValue()
+			if err != nil {
+				return consoleCommandArgs{}, err
+			}
+			parsed.region = val
+			parsed.regionSet = true
+		case "--print":
+			val, err := parseBoolFlag()
+			if err != nil {
+				return consoleCommandArgs{}, err
+			}
+			parsed.printOnly = val
+		case "--logout":
+			val, err := parseBoolFlag()
+			if err != nil {
+				return consoleCommandArgs{}, err
+			}
+			parsed.logout = val
+		case "--headless":
+			val, err := parseBoolFlag()
+			if err != nil {
+				return consoleCommandArgs{}, err
+			}
+			parsed.headless = val
+		case "--debug":
+			val, err := parseBoolFlag()
+			if err != nil {
+				return consoleCommandArgs{}, err
+			}
+			parsed.debug = val
+		default:
+			return consoleCommandArgs{}, fmt.Errorf("unknown flag: %s", flagName)
+		}
+	}
+
+	if len(positionals) > 1 {
+		return consoleCommandArgs{}, fmt.Errorf("unexpected extra argument(s): %s (expected at most 1 service name)", strings.Join(positionals[1:], ", "))
+	}
+	if len(positionals) == 1 {
+		parsed.service = positionals[0]
+	}
+	return parsed, nil
+}
+
+func flagIsSet(c *cli.Context, name string) bool {
+	if c == nil {
+		return false
+	}
+	for _, ctx := range c.Lineage() {
+		if ctx.IsSet(name) {
+			return true
+		}
+	}
+	return false
 }
 
 func flagString(c *cli.Context, name string) string {
@@ -1116,6 +1311,10 @@ func applyForceFlagForPortal(force bool, portal PortalContext, configPath string
 }
 
 func initializeLogger(context *cli.Context) {
+	initializeLoggerWithOptions(context.Bool("debug"), context.Bool("quiet"))
+}
+
+func initializeLoggerWithOptions(debug, quiet bool) {
 	config := zap.NewProductionEncoderConfig()
 	config.EncodeTime = zapcore.TimeEncoderOfLayout("2006-01-02 15:04:05")
 
@@ -1126,7 +1325,7 @@ func initializeLogger(context *cli.Context) {
 	stdErr := zapcore.Lock(os.Stderr)
 	encoder := zapcore.NewConsoleEncoder(config)
 
-	if context.Bool("quiet") {
+	if quiet {
 		core := zapcore.NewCore(encoder, stdErr, zapcore.ErrorLevel)
 		logger := zap.New(core, zap.ErrorOutput(stdErr))
 		zap.ReplaceGlobals(logger)
@@ -1136,7 +1335,7 @@ func initializeLogger(context *cli.Context) {
 	stdOut := zapcore.Lock(os.Stdout)
 
 	var options []zap.Option
-	if context.Bool("debug") {
+	if debug {
 		logLevel = zapcore.DebugLevel
 		config.EncodeCaller = zapcore.ShortCallerEncoder
 		config.CallerKey = "callerKey"

@@ -1903,3 +1903,65 @@ func TestRunInteractivePortalFlowRedrawGatingAndOrdering(t *testing.T) {
 		})
 	}
 }
+
+func TestConsoleCommand(t *testing.T) {
+	t.Run("rejects extra positional args", func(t *testing.T) {
+		app := buildApp()
+		var buf bytes.Buffer
+		app.Writer = &buf
+		err := app.Run([]string{"go-aws-sso", "console", "ec2", "s3"})
+		if err == nil {
+			t.Fatal("expected error for extra positional arguments, got nil")
+		}
+		if !strings.Contains(err.Error(), "unexpected extra argument") {
+			t.Errorf("error = %q, want substring %q", err.Error(), "unexpected extra argument")
+		}
+	})
+
+	t.Run("logout print works without credentials", func(t *testing.T) {
+		t.Setenv("AWS_ACCESS_KEY_ID", "")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+		t.Setenv("AWS_SESSION_TOKEN", "")
+		t.Setenv("AWS_PROFILE", "")
+		t.Setenv("AWS_REGION", "")
+		t.Setenv("AWS_DEFAULT_REGION", "")
+		t.Setenv("AWS_CONFIG_FILE", filepath.Join(t.TempDir(), "missing-config"))
+		t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "missing-creds"))
+
+		app := buildApp()
+		var buf bytes.Buffer
+		app.Writer = &buf
+		configPath := filepath.Join(t.TempDir(), "config.yml")
+		if err := app.Run([]string{"go-aws-sso", "--config-path", configPath, "console", "--logout", "--print"}); err != nil {
+			t.Fatalf("console --logout --print failed: %v", err)
+		}
+		want := "https://signin.aws.amazon.com/oauth?Action=logout&redirect_uri=https://aws.amazon.com"
+		if strings.TrimSpace(buf.String()) != want {
+			t.Errorf("output = %q, want %q", buf.String(), want)
+		}
+	})
+
+	t.Run("logout print govcloud region", func(t *testing.T) {
+		app := buildApp()
+		var buf bytes.Buffer
+		app.Writer = &buf
+		configPath := filepath.Join(t.TempDir(), "config.yml")
+		if err := app.Run([]string{"go-aws-sso", "--config-path", configPath, "console", "--logout", "--region", "us-gov-west-1", "--print"}); err != nil {
+			t.Fatalf("console --logout --region us-gov-west-1 --print failed: %v", err)
+		}
+		want := "https://signin.amazonaws-us-gov.com/oauth?Action=logout&redirect_uri=https://amazonaws-us-gov.com"
+		if strings.TrimSpace(buf.String()) != want {
+			t.Errorf("output = %q, want %q", buf.String(), want)
+		}
+	})
+
+	t.Run("flags after service", func(t *testing.T) {
+		parsed, err := parseConsoleArgs([]string{"ec2", "--print", "-p", "dev", "--region=us-west-2"})
+		if err != nil {
+			t.Fatalf("parseConsoleArgs failed: %v", err)
+		}
+		if parsed.service != "ec2" || !parsed.printOnly || !parsed.profileSet || parsed.profile != "dev" || !parsed.regionSet || parsed.region != "us-west-2" {
+			t.Errorf("unexpected parsed args: %+v", parsed)
+		}
+	})
+}

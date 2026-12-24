@@ -110,6 +110,28 @@ OPTIONS:
    --help, -h                   show help
 ```
 
+### Open AWS Management Console
+
+Open a federated AWS Management Console session in your web browser using your active AWS credentials (`credential_process`, persisted credentials, `AWS_PROFILE`, or `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN`). GovCloud regions (`us-gov-*`) automatically use GovCloud federation endpoints.
+
+```bash
+# Open the default AWS Console home page
+go-aws-sso console
+
+# Open a specific service console (flags can appear before or after the service)
+go-aws-sso console ec2
+
+# Use a specific AWS profile and region override
+go-aws-sso console s3 --profile my-profile --region us-west-2
+
+# Print the console URL instead of opening a browser
+go-aws-sso console ec2 --print
+
+# Open or print the AWS console logout URL (works without credentials)
+go-aws-sso console --logout
+go-aws-sso console --logout --print
+```
+
 ### Multi-Portal Support
 
 Define multiple named SSO portals in a single YAML configuration file (defaults to `go-aws-sso/config.yml` inside the OS user config directory):
@@ -298,6 +320,7 @@ COMMANDS:
    portal   Manage configured SSO portals
    refresh  Refresh your previously used credentials.
    assume   Assume directly into an account and SSO role
+   console  Open the AWS Management Console in your web browser
    help, h  Shows a list of commands or help for one command
 
 GLOBAL OPTIONS:
