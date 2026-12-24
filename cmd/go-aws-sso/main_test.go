@@ -1237,3 +1237,189 @@ func TestPortalAddAndEditFlagOrder(t *testing.T) {
 		})
 	}
 }
+
+type tabSwitchMockPrompt struct {
+	tabResponses []struct {
+		index int
+		err   error
+	}
+	tabCalls    int
+	selectIndex int
+	selectCalls int
+}
+
+func (m *tabSwitchMockPrompt) Select(_ string, _ []string, _ func(input string, index int) bool) (int, string) {
+	m.selectCalls++
+	return m.selectIndex, ""
+}
+
+func (m *tabSwitchMockPrompt) Prompt(_ string, _ string) string {
+	return ""
+}
+
+func (m *tabSwitchMockPrompt) SelectOrSwitchPortal(_ string, _ []string, _ func(input string, index int) bool) (int, string, error) {
+	if m.tabCalls >= len(m.tabResponses) {
+		return 0, "", errors.New("unexpected extra SelectOrSwitchPortal call")
+	}
+	resp := m.tabResponses[m.tabCalls]
+	m.tabCalls++
+	return resp.index, "", resp.err
+}
+
+func TestRunInteractivePortalFlowSwitchesPortalWithTab(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	prevCreds := CredentialsFilePath
+	CredentialsFilePath = filepath.Join(t.TempDir(), "credentials")
+	defer func() { CredentialsFilePath = prevCreds }()
+
+	configPath := filepath.Join(t.TempDir(), "config.yml")
+	cfg := AppConfig{
+		Portals: map[string]PortalConfig{
+			"nine":     {StartURL: "https://nine.awsapps.com/start", Region: "ap-southeast-2"},
+			"streamco": {StartURL: "https://streamco.awsapps.com/start", Region: "us-east-1"},
+		},
+	}
+	if err := WriteAppConfig(configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteActivePortal(configPath, "nine"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-populate valid cached tokens for both portals so no OIDC browser flow runs.
+	for _, p := range []struct {
+		startURL string
+		region   string
+		token    string
+	}{
+		{"https://nine.awsapps.com/start", "ap-southeast-2", "token-nine"},
+		{"https://streamco.awsapps.com/start", "us-east-1", "token-streamco"},
+	} {
+		WriteStructToFile(ClientInformation{
+			StartUrl:             p.startURL,
+			Region:               p.region,
+			AccessToken:          p.token,
+			AccessTokenExpiresAt: time.Now().Add(time.Hour),
+		}, PortalCacheFileDestination(p.startURL, p.region, "access-token"))
+	}
+
+	var initRegions []string
+	var gotRoleReq sso.GetRoleCredentialsInput
+	initClients := func(region string) (ssooidciface.SSOOIDCAPI, ssoiface.SSOAPI) {
+		initRegions = append(initRegions, region)
+		switch region {
+		case "ap-southeast-2":
+			return mockSSOOIDCClient{}, mockSSOClient{
+				ListAccountsOutput: sso.ListAccountsOutput{
+					AccountList: []*sso.AccountInfo{
+						{AccountId: aws.String("111111111111"), AccountName: aws.String("nine-acct")},
+					},
+				},
+			}
+		case "us-east-1":
+			return mockSSOOIDCClient{}, mockSSOClient{
+				ReceivedInput: &gotRoleReq,
+				ListAccountsOutput: sso.ListAccountsOutput{
+					AccountList: []*sso.AccountInfo{
+						{AccountId: aws.String("222222222222"), AccountName: aws.String("streamco-acct")},
+					},
+				},
+				ListAccountRolesOutput: sso.ListAccountRolesOutput{
+					RoleList: []*sso.RoleInfo{
+						{AccountId: aws.String("222222222222"), RoleName: aws.String("StreamcoAdmin")},
+					},
+				},
+				GetRoleCredentialsOutput: sso.GetRoleCredentialsOutput{
+					RoleCredentials: &sso.RoleCredentials{
+						AccessKeyId:     aws.String("AKIASTREAMCO"),
+						SecretAccessKey: aws.String("secret"),
+						SessionToken:    aws.String("session"),
+						Expiration:      aws.Int64(time.Now().Add(time.Hour).UnixMilli()),
+					},
+				},
+			}
+		default:
+			t.Fatalf("unexpected region %q", region)
+			return nil, nil
+		}
+	}
+
+	initialPortal, err := ResolvePortal(cfg, PortalResolveOptions{
+		ExplicitPortal: "nine",
+		ConfigPath:     configPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Press Tab on nine -> switch to streamco -> select streamco account #0.
+	selector := &tabSwitchMockPrompt{
+		tabResponses: []struct {
+			index int
+			err   error
+		}{
+			{err: ErrSwitchPortal},
+			{index: 0, err: nil},
+		},
+	}
+
+	err = runInteractivePortalFlow(
+		cfg,
+		initialPortal,
+		SortedPortalNames(cfg),
+		mockTime{},
+		"streamco-dev",
+		configPath,
+		false, // persist=false -> credential_process
+		false,
+		false,
+		selector,
+		initClients,
+	)
+	if err != nil {
+		t.Fatalf("runInteractivePortalFlow failed: %v", err)
+	}
+
+	if !reflect.DeepEqual(initRegions, []string{"ap-southeast-2", "us-east-1"}) {
+		t.Errorf("initClients regions = %v, want [ap-southeast-2 us-east-1]", initRegions)
+	}
+	if aws.StringValue(gotRoleReq.AccountId) != "222222222222" ||
+		aws.StringValue(gotRoleReq.RoleName) != "StreamcoAdmin" ||
+		aws.StringValue(gotRoleReq.AccessToken) != "token-streamco" {
+		t.Errorf("GetRoleCredentials input = {account:%q role:%q token:%q}, want streamco values",
+			aws.StringValue(gotRoleReq.AccountId), aws.StringValue(gotRoleReq.RoleName), aws.StringValue(gotRoleReq.AccessToken))
+	}
+
+	credsBytes, err := os.ReadFile(CredentialsFilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds := string(credsBytes)
+	for _, want := range []string{
+		"[streamco-dev]",
+		"region             = us-east-1",
+		"credential_process =",
+		"--portal streamco",
+		"--start-url https://streamco.awsapps.com/start",
+		"--region us-east-1",
+		"-a 222222222222",
+		"-n StreamcoAdmin",
+		"-p streamco-dev",
+	} {
+		if !strings.Contains(creds, want) {
+			t.Errorf("credentials file missing %q:\n%s", want, creds)
+		}
+	}
+
+	// Ensure .active-portal was NOT mutated.
+	active, err := ReadActivePortal(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if active != "nine" {
+		t.Errorf("active portal = %q, want %q (must not mutate .active-portal)", active, "nine")
+	}
+}

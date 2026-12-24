@@ -349,15 +349,37 @@ func buildApp() *cli.App {
 				return err
 			}
 
+			configPath := flagString(context, "config-path")
+			if interactive && portal.Name != "" {
+				if cfg, cfgErr := ReadAppConfig(configPath); cfgErr == nil {
+					portalNames := SortedPortalNames(cfg)
+					if len(portalNames) > 1 {
+						return runInteractivePortalFlow(
+							cfg,
+							portal,
+							portalNames,
+							Time{},
+							flagString(context, "profile"),
+							configPath,
+							context.Bool("persist"),
+							context.Bool("headless"),
+							context.Bool("force"),
+							Prompter{},
+							InitClients,
+						)
+					}
+				}
+			}
+
 			oidcApi, ssoApi := InitClients(portal.Region)
-			applyForceFlagForPortal(context.Bool("force"), portal, flagString(context, "config-path"))
+			applyForceFlagForPortal(context.Bool("force"), portal, configPath)
 			startForPortal(
 				oidcApi,
 				ssoApi,
 				Time{},
 				portal,
 				flagString(context, "profile"),
-				flagString(context, "config-path"),
+				configPath,
 				context.Bool("persist"),
 				context.Bool("headless"),
 				Prompter{},
@@ -905,6 +927,83 @@ func start(oidcClient ssooidciface.SSOOIDCAPI, ssoClient ssoiface.SSOAPI, contex
 	)
 }
 
+type portalSession struct {
+	oidcClient ssooidciface.SSOOIDCAPI
+	ssoClient  ssoiface.SSOAPI
+	clientInfo *ClientInformation
+}
+
+func runInteractivePortalFlow(
+	cfg AppConfig,
+	initialPortal PortalContext,
+	portalNames []string,
+	timer Timer,
+	profile string,
+	configPath string,
+	persist bool,
+	headless bool,
+	force bool,
+	promptSelector Prompt,
+	initClients func(region string) (ssooidciface.SSOOIDCAPI, ssoiface.SSOAPI),
+) error {
+	LoadRuntimeConfig(headless)
+	applyForceFlagForPortal(force, initialPortal, configPath)
+
+	fmt.Println("Hint: fuzzy search supported. Enter #{Int} to select directly. Tab to switch portal.")
+
+	sessions := make(map[string]*portalSession, len(portalNames))
+	currentPortal := initialPortal
+	switched := false
+
+	for {
+		sess := sessions[currentPortal.Name]
+		if sess == nil {
+			oidcClient, ssoClient := initClients(currentPortal.Region)
+			clientInfo := ProcessClientInformationForPortal(oidcClient, timer, currentPortal.StartURL, currentPortal.Region, configPath)
+			sess = &portalSession{
+				oidcClient: oidcClient,
+				ssoClient:  ssoClient,
+				clientInfo: clientInfo,
+			}
+			sessions[currentPortal.Name] = sess
+		}
+
+		if switched && stdoutIsTerminal() {
+			fmt.Print("\r\033[1A\033[2K")
+		}
+
+		accountInfo, awsErr, switchPortal := RetrieveAccountInfoWithPortalSwitch(*sess.clientInfo, sess.ssoClient, promptSelector, portalNames, currentPortal.Name)
+		if awsErr != nil {
+			if awsErr.StatusCode() == 401 { // unauthorized
+				err := RemovePortalTokenCache(currentPortal.StartURL, currentPortal.Region, configPath)
+				check(err)
+				sess.clientInfo = ProcessClientInformationForPortal(sess.oidcClient, timer, currentPortal.StartURL, currentPortal.Region, configPath)
+				accountInfo, awsErr, switchPortal = RetrieveAccountInfoWithPortalSwitch(*sess.clientInfo, sess.ssoClient, promptSelector, portalNames, currentPortal.Name)
+				check(awsErr)
+			} else {
+				check(awsErr)
+			}
+		}
+
+		if switchPortal {
+			nextName := NextPortalName(portalNames, currentPortal.Name)
+			nextPortal, err := ResolvePortal(cfg, PortalResolveOptions{
+				ExplicitPortal: nextName,
+				ConfigPath:     configPath,
+			})
+			if err != nil {
+				return err
+			}
+			currentPortal = nextPortal
+			switched = true
+			continue
+		}
+
+		completePortalLogin(sess.oidcClient, sess.ssoClient, timer, currentPortal, sess.clientInfo, accountInfo, profile, configPath, persist, promptSelector)
+		return nil
+	}
+}
+
 func startForPortal(oidcClient ssooidciface.SSOOIDCAPI, ssoClient ssoiface.SSOAPI, timer Timer, portal PortalContext, profile, configPath string, persist, headless bool, promptSelector Prompt) {
 	LoadRuntimeConfig(headless)
 	clientInformation := ProcessClientInformationForPortal(oidcClient, timer, portal.StartURL, portal.Region, configPath)
@@ -917,6 +1016,10 @@ func startForPortal(oidcClient ssooidciface.SSOOIDCAPI, ssoClient ssoiface.SSOAP
 			check(awsErr)
 		}
 	}
+	completePortalLogin(oidcClient, ssoClient, timer, portal, clientInformation, accountInfo, profile, configPath, persist, promptSelector)
+}
+
+func completePortalLogin(oidcClient ssooidciface.SSOOIDCAPI, ssoClient ssoiface.SSOAPI, timer Timer, portal PortalContext, clientInformation *ClientInformation, accountInfo *sso.AccountInfo, profile, configPath string, persist bool, promptSelector Prompt) {
 	roleInfo, roleErr := RetrieveRoleInfo(accountInfo, *clientInformation, ssoClient, promptSelector)
 	if roleErr != nil {
 		check(roleErr)

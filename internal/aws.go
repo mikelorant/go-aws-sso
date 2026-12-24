@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -53,6 +54,53 @@ func RetrieveRoleInfo(accountInfo *sso.AccountInfo, clientInformation ClientInfo
 }
 
 func RetrieveAccountInfo(clientInformation ClientInformation, ssoClient ssoiface.SSOAPI, selector Prompt) (*sso.AccountInfo, awserr.RequestFailure) {
+	sortedAccounts, awsErr := listAndSortAccounts(clientInformation, ssoClient)
+	if awsErr != nil {
+		return nil, awsErr
+	}
+
+	accountsToSelect, linePrefix := formatAccountChoices(sortedAccounts)
+	fmt.Println("Hint: fuzzy search supported. To choose one account directly just enter #{Int}.")
+
+	indexChoice, _ := selector.Select("Select your account", accountsToSelect, fuzzySearchWithPrefixAnchor(accountsToSelect, linePrefix))
+	return finalizeAccountSelection(sortedAccounts, indexChoice), nil
+}
+
+func RetrieveAccountInfoWithPortalSwitch(clientInformation ClientInformation, ssoClient ssoiface.SSOAPI, selector Prompt, portalNames []string, activePortal string) (*sso.AccountInfo, awserr.RequestFailure, bool) {
+	sortedAccounts, awsErr := listAndSortAccounts(clientInformation, ssoClient)
+	if awsErr != nil {
+		return nil, awsErr, false
+	}
+
+	accountsToSelect, linePrefix := formatAccountChoices(sortedAccounts)
+	searcher := fuzzySearchWithPrefixAnchor(accountsToSelect, linePrefix)
+
+	var indexChoice int
+	if len(portalNames) <= 1 {
+		fmt.Println("Hint: fuzzy search supported. To choose one account directly just enter #{Int}.")
+		indexChoice, _ = selector.Select("Select your account", accountsToSelect, searcher)
+		return finalizeAccountSelection(sortedAccounts, indexChoice), nil, false
+	}
+
+	fmt.Println(FormatPortalTabLine(portalNames, activePortal))
+
+	if tabSel, ok := selector.(PortalTabSelector); ok {
+		var err error
+		indexChoice, _, err = tabSel.SelectOrSwitchPortal("Select your account", accountsToSelect, searcher)
+		if errors.Is(err, ErrSwitchPortal) {
+			return nil, nil, true
+		}
+		if err != nil {
+			check(err)
+		}
+	} else {
+		indexChoice, _ = selector.Select("Select your account", accountsToSelect, searcher)
+	}
+
+	return finalizeAccountSelection(sortedAccounts, indexChoice), nil, false
+}
+
+func listAndSortAccounts(clientInformation ClientInformation, ssoClient ssoiface.SSOAPI) ([]sso.AccountInfo, awserr.RequestFailure) {
 	var maxSize int64 = 100 // default is 20, but sometimes you have more accounts available ;-)
 	lai := sso.ListAccountsInput{AccessToken: &clientInformation.AccessToken, MaxResults: &maxSize}
 
@@ -74,26 +122,25 @@ func RetrieveAccountInfo(clientInformation ClientInformation, ssoClient ssoiface
 		lai.NextToken = accounts.NextToken
 	}
 
-	sortedAccounts := sortAccounts(allAccounts)
+	return sortAccounts(allAccounts), nil
+}
 
+func formatAccountChoices(sortedAccounts []sso.AccountInfo) ([]string, string) {
 	var accountsToSelect []string
 	linePrefix := "#"
 
 	for i, info := range sortedAccounts {
 		accountsToSelect = append(accountsToSelect, linePrefix+strconv.Itoa(i)+" "+*info.AccountName+" "+*info.AccountId)
 	}
+	return accountsToSelect, linePrefix
+}
 
-	fmt.Println("Hint: fuzzy search supported. To choose one account directly just enter #{Int}.")
-
-	indexChoice, _ := selector.Select("Select your account", accountsToSelect, fuzzySearchWithPrefixAnchor(accountsToSelect, linePrefix))
-
+func finalizeAccountSelection(sortedAccounts []sso.AccountInfo, indexChoice int) *sso.AccountInfo {
 	fmt.Println()
-
 	accountInfo := sortedAccounts[indexChoice]
-
 	zap.S().Infof("Selected account: %s - %s", *accountInfo.AccountName, *accountInfo.AccountId)
 	fmt.Println()
-	return &accountInfo, nil
+	return &accountInfo
 }
 
 func sortAccounts(accountList []*sso.AccountInfo) []sso.AccountInfo {
