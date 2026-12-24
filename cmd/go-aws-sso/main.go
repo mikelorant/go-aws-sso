@@ -956,6 +956,10 @@ func runInteractivePortalFlow(
 	switched := false
 
 	for {
+		if switched && stdoutIsTerminal() {
+			fmt.Print("\r\033[1A\033[2K")
+		}
+
 		sess := sessions[currentPortal.Name]
 		if sess == nil {
 			oidcClient, ssoClient := initClients(currentPortal.Region)
@@ -966,10 +970,6 @@ func runInteractivePortalFlow(
 				clientInfo: clientInfo,
 			}
 			sessions[currentPortal.Name] = sess
-		}
-
-		if switched && stdoutIsTerminal() {
-			fmt.Print("\r\033[1A\033[2K")
 		}
 
 		accountInfo, awsErr, switchPortal := RetrieveAccountInfoWithPortalSwitch(*sess.clientInfo, sess.ssoClient, promptSelector, portalNames, currentPortal.Name)

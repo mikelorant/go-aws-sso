@@ -6,6 +6,7 @@ import (
 	"flag"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1421,5 +1422,484 @@ func TestRunInteractivePortalFlowSwitchesPortalWithTab(t *testing.T) {
 	}
 	if active != "nine" {
 		t.Errorf("active portal = %q, want %q (must not mutate .active-portal)", active, "nine")
+	}
+}
+
+type trackingOIDCClient struct {
+	ssooidciface.SSOOIDCAPI
+	token         string
+	onRegister    func()
+	onCreate      func()
+	registerCalls *int
+	createCalls   *int
+}
+
+func (m trackingOIDCClient) RegisterClient(_ *ssooidc.RegisterClientInput) (*ssooidc.RegisterClientOutput, error) {
+	if m.registerCalls != nil {
+		*m.registerCalls++
+	}
+	if m.onRegister != nil {
+		m.onRegister()
+	}
+	expires := int64(0)
+	return &ssooidc.RegisterClientOutput{
+		ClientId:              aws.String("cid"),
+		ClientSecret:          aws.String("csec"),
+		ClientSecretExpiresAt: &expires,
+	}, nil
+}
+
+func (m trackingOIDCClient) StartDeviceAuthorization(_ *ssooidc.StartDeviceAuthorizationInput) (*ssooidc.StartDeviceAuthorizationOutput, error) {
+	return &ssooidc.StartDeviceAuthorizationOutput{
+		DeviceCode:              aws.String("dcode"),
+		VerificationUriComplete: aws.String("https://verify"),
+	}, nil
+}
+
+func (m trackingOIDCClient) CreateToken(_ *ssooidc.CreateTokenInput) (*ssooidc.CreateTokenOutput, error) {
+	if m.createCalls != nil {
+		*m.createCalls++
+	}
+	if m.onCreate != nil {
+		m.onCreate()
+	}
+	return &ssooidc.CreateTokenOutput{
+		AccessToken: aws.String(m.token),
+	}, nil
+}
+
+type trackingSSOClient struct {
+	ssoiface.SSOAPI
+	listAccountsFn           func(in *sso.ListAccountsInput) (*sso.ListAccountsOutput, error)
+	listAccountRolesOutput   sso.ListAccountRolesOutput
+	getRoleCredentialsOutput sso.GetRoleCredentialsOutput
+	gotRoleReq               *sso.GetRoleCredentialsInput
+}
+
+func (m trackingSSOClient) ListAccounts(in *sso.ListAccountsInput) (*sso.ListAccountsOutput, error) {
+	return m.listAccountsFn(in)
+}
+
+func (m trackingSSOClient) ListAccountRoles(_ *sso.ListAccountRolesInput) (*sso.ListAccountRolesOutput, error) {
+	return &m.listAccountRolesOutput, nil
+}
+
+func (m trackingSSOClient) GetRoleCredentials(in *sso.GetRoleCredentialsInput) (*sso.GetRoleCredentialsOutput, error) {
+	if m.gotRoleReq != nil {
+		*m.gotRoleReq = *in
+	}
+	return &m.getRoleCredentialsOutput, nil
+}
+
+func captureMainStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	defer func() { os.Stdout = orig }()
+
+	fn()
+
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if _, err := io.Copy(&buf, r); err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Close()
+	return buf.String()
+}
+
+func setupInteractivePortalTestEnv(t *testing.T) (AppConfig, PortalContext, string) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("TMPDIR", t.TempDir())
+
+	prevCreds := CredentialsFilePath
+	CredentialsFilePath = filepath.Join(t.TempDir(), "credentials")
+	t.Cleanup(func() { CredentialsFilePath = prevCreds })
+
+	configPath := filepath.Join(t.TempDir(), "config.yml")
+	cfg := AppConfig{
+		Portals: map[string]PortalConfig{
+			"nine":     {StartURL: "https://nine.awsapps.com/start", Region: "ap-southeast-2"},
+			"streamco": {StartURL: "https://streamco.awsapps.com/start", Region: "us-east-1"},
+		},
+	}
+	if err := WriteAppConfig(configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteActivePortal(configPath, "nine"); err != nil {
+		t.Fatal(err)
+	}
+
+	initialPortal, err := ResolvePortal(cfg, PortalResolveOptions{
+		ExplicitPortal: "nine",
+		ConfigPath:     configPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg, initialPortal, configPath
+}
+
+func TestRunInteractivePortalFlowCachesSessionsAcrossTabBack(t *testing.T) {
+	cfg, initialPortal, configPath := setupInteractivePortalTestEnv(t)
+
+	var initRegions []string
+	registerCalls := map[string]int{}
+	createCalls := map[string]int{}
+	var gotRoleReq sso.GetRoleCredentialsInput
+	exp := time.Now().Add(time.Hour).UnixMilli()
+
+	initClients := func(region string) (ssooidciface.SSOOIDCAPI, ssoiface.SSOAPI) {
+		initRegions = append(initRegions, region)
+		switch region {
+		case "ap-southeast-2":
+			return trackingOIDCClient{
+					token:      "token-nine",
+					onRegister: func() { registerCalls[region]++ },
+					onCreate:   func() { createCalls[region]++ },
+				}, trackingSSOClient{
+					gotRoleReq: &gotRoleReq,
+					listAccountsFn: func(_ *sso.ListAccountsInput) (*sso.ListAccountsOutput, error) {
+						return &sso.ListAccountsOutput{
+							AccountList: []*sso.AccountInfo{
+								{AccountId: aws.String("111111111111"), AccountName: aws.String("nine-acct")},
+							},
+						}, nil
+					},
+					listAccountRolesOutput: sso.ListAccountRolesOutput{
+						RoleList: []*sso.RoleInfo{
+							{AccountId: aws.String("111111111111"), RoleName: aws.String("NineAdmin")},
+						},
+					},
+					getRoleCredentialsOutput: sso.GetRoleCredentialsOutput{
+						RoleCredentials: &sso.RoleCredentials{
+							AccessKeyId:     aws.String("AKIANINE"),
+							SecretAccessKey: aws.String("secret"),
+							SessionToken:    aws.String("session"),
+							Expiration:      &exp,
+						},
+					},
+				}
+		case "us-east-1":
+			// Remove nine's disk cache before streamco runs; tabbing back must still reuse nine's cached session without re-auth.
+			if err := RemovePortalTokenCache("https://nine.awsapps.com/start", "ap-southeast-2", configPath); err != nil {
+				t.Fatalf("remove nine token cache: %v", err)
+			}
+			return trackingOIDCClient{
+					token:      "token-streamco",
+					onRegister: func() { registerCalls[region]++ },
+					onCreate:   func() { createCalls[region]++ },
+				}, trackingSSOClient{
+					listAccountsFn: func(_ *sso.ListAccountsInput) (*sso.ListAccountsOutput, error) {
+						return &sso.ListAccountsOutput{
+							AccountList: []*sso.AccountInfo{
+								{AccountId: aws.String("222222222222"), AccountName: aws.String("streamco-acct")},
+							},
+						}, nil
+					},
+				}
+		default:
+			t.Fatalf("unexpected region %q", region)
+			return nil, nil
+		}
+	}
+
+	selector := &tabSwitchMockPrompt{
+		tabResponses: []struct {
+			index int
+			err   error
+		}{
+			{err: ErrSwitchPortal}, // nine -> streamco
+			{err: ErrSwitchPortal}, // streamco -> nine
+			{index: 0, err: nil},   // select nine account #0
+		},
+	}
+
+	err := runInteractivePortalFlow(
+		cfg,
+		initialPortal,
+		SortedPortalNames(cfg),
+		Time{},
+		"nine-dev",
+		configPath,
+		false,
+		true, // headless so no browser is launched
+		false,
+		selector,
+		initClients,
+	)
+	if err != nil {
+		t.Fatalf("runInteractivePortalFlow failed: %v", err)
+	}
+
+	if !reflect.DeepEqual(initRegions, []string{"ap-southeast-2", "us-east-1"}) {
+		t.Errorf("initClients regions = %v, want [ap-southeast-2 us-east-1]", initRegions)
+	}
+	if registerCalls["ap-southeast-2"] != 1 || registerCalls["us-east-1"] != 1 {
+		t.Errorf("RegisterClient calls = %v, want 1 per portal", registerCalls)
+	}
+	if createCalls["ap-southeast-2"] != 1 || createCalls["us-east-1"] != 1 {
+		t.Errorf("CreateToken calls = %v, want 1 per portal", createCalls)
+	}
+	if aws.StringValue(gotRoleReq.AccountId) != "111111111111" ||
+		aws.StringValue(gotRoleReq.RoleName) != "NineAdmin" ||
+		aws.StringValue(gotRoleReq.AccessToken) != "token-nine" {
+		t.Errorf("GetRoleCredentials input = {account:%q role:%q token:%q}, want nine cached session",
+			aws.StringValue(gotRoleReq.AccountId), aws.StringValue(gotRoleReq.RoleName), aws.StringValue(gotRoleReq.AccessToken))
+	}
+}
+
+func TestRunInteractivePortalFlowRetriesOn401AndUpdatesSession(t *testing.T) {
+	cfg, initialPortal, configPath := setupInteractivePortalTestEnv(t)
+
+	WriteStructToFile(ClientInformation{
+		StartUrl:             "https://nine.awsapps.com/start",
+		Region:               "ap-southeast-2",
+		AccessToken:          "stale-token-nine",
+		AccessTokenExpiresAt: time.Now().Add(time.Hour),
+	}, PortalCacheFileDestination("https://nine.awsapps.com/start", "ap-southeast-2", "access-token"))
+	WriteStructToFile(ClientInformation{
+		StartUrl:             "https://streamco.awsapps.com/start",
+		Region:               "us-east-1",
+		AccessToken:          "token-streamco",
+		AccessTokenExpiresAt: time.Now().Add(time.Hour),
+	}, PortalCacheFileDestination("https://streamco.awsapps.com/start", "us-east-1", "access-token"))
+
+	var initRegions []string
+	var nineListTokens []string
+	nineRegisterCalls := 0
+	nineCreateCalls := 0
+	var gotRoleReq sso.GetRoleCredentialsInput
+	exp := time.Now().Add(time.Hour).UnixMilli()
+
+	initClients := func(region string) (ssooidciface.SSOOIDCAPI, ssoiface.SSOAPI) {
+		initRegions = append(initRegions, region)
+		switch region {
+		case "ap-southeast-2":
+			return trackingOIDCClient{
+					token:         "fresh-token-nine",
+					registerCalls: &nineRegisterCalls,
+					createCalls:   &nineCreateCalls,
+				}, trackingSSOClient{
+					gotRoleReq: &gotRoleReq,
+					listAccountsFn: func(in *sso.ListAccountsInput) (*sso.ListAccountsOutput, error) {
+						nineListTokens = append(nineListTokens, aws.StringValue(in.AccessToken))
+						if len(nineListTokens) == 1 {
+							return nil, awserr.NewRequestFailure(awserr.New("UnauthorizedException", "expired", nil), 401, "req-1")
+						}
+						return &sso.ListAccountsOutput{
+							AccountList: []*sso.AccountInfo{
+								{AccountId: aws.String("111111111111"), AccountName: aws.String("nine-acct")},
+							},
+						}, nil
+					},
+					listAccountRolesOutput: sso.ListAccountRolesOutput{
+						RoleList: []*sso.RoleInfo{
+							{AccountId: aws.String("111111111111"), RoleName: aws.String("NineAdmin")},
+						},
+					},
+					getRoleCredentialsOutput: sso.GetRoleCredentialsOutput{
+						RoleCredentials: &sso.RoleCredentials{
+							AccessKeyId:     aws.String("AKIANINE"),
+							SecretAccessKey: aws.String("secret"),
+							SessionToken:    aws.String("session"),
+							Expiration:      &exp,
+						},
+					},
+				}
+		case "us-east-1":
+			return trackingOIDCClient{token: "unused"}, trackingSSOClient{
+				listAccountsFn: func(_ *sso.ListAccountsInput) (*sso.ListAccountsOutput, error) {
+					return &sso.ListAccountsOutput{
+						AccountList: []*sso.AccountInfo{
+							{AccountId: aws.String("222222222222"), AccountName: aws.String("streamco-acct")},
+						},
+					}, nil
+				},
+			}
+		default:
+			t.Fatalf("unexpected region %q", region)
+			return nil, nil
+		}
+	}
+
+	selector := &tabSwitchMockPrompt{
+		tabResponses: []struct {
+			index int
+			err   error
+		}{
+			{err: ErrSwitchPortal}, // nine (after 401 retry) -> streamco
+			{err: ErrSwitchPortal}, // streamco -> nine (reuses updated sess.clientInfo)
+			{index: 0, err: nil},   // select nine account #0
+		},
+	}
+
+	err := runInteractivePortalFlow(
+		cfg,
+		initialPortal,
+		SortedPortalNames(cfg),
+		Time{},
+		"nine-dev",
+		configPath,
+		false,
+		true,
+		false,
+		selector,
+		initClients,
+	)
+	if err != nil {
+		t.Fatalf("runInteractivePortalFlow failed: %v", err)
+	}
+
+	if !reflect.DeepEqual(initRegions, []string{"ap-southeast-2", "us-east-1"}) {
+		t.Errorf("initClients regions = %v, want [ap-southeast-2 us-east-1]", initRegions)
+	}
+	if !reflect.DeepEqual(nineListTokens, []string{"stale-token-nine", "fresh-token-nine", "fresh-token-nine"}) {
+		t.Errorf("nine ListAccounts tokens = %v, want [stale-token-nine fresh-token-nine fresh-token-nine]", nineListTokens)
+	}
+	if nineRegisterCalls != 1 || nineCreateCalls != 1 {
+		t.Errorf("nine auth calls: register=%d create=%d, want 1 and 1", nineRegisterCalls, nineCreateCalls)
+	}
+	if aws.StringValue(gotRoleReq.AccessToken) != "fresh-token-nine" {
+		t.Errorf("GetRoleCredentials token = %q, want fresh-token-nine", aws.StringValue(gotRoleReq.AccessToken))
+	}
+	cachedNine, err := ReadClientInformation(PortalCacheFileDestination("https://nine.awsapps.com/start", "ap-southeast-2", "access-token"))
+	if err != nil || cachedNine.AccessToken != "fresh-token-nine" {
+		t.Errorf("nine cached token = %+v (err=%v), want fresh-token-nine", cachedNine, err)
+	}
+}
+
+func TestRunInteractivePortalFlowRedrawGatingAndOrdering(t *testing.T) {
+	const ansiClearPrevLine = "\r\033[1A\033[2K"
+
+	for _, tt := range []struct {
+		name  string
+		isTTY bool
+	}{
+		{name: "tty redraws before init and auth", isTTY: true},
+		{name: "non-tty skips ANSI redraw", isTTY: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, initialPortal, configPath := setupInteractivePortalTestEnv(t)
+
+			// Cache only nine so switching to streamco triggers initClients + RegisterClient.
+			WriteStructToFile(ClientInformation{
+				StartUrl:             "https://nine.awsapps.com/start",
+				Region:               "ap-southeast-2",
+				AccessToken:          "token-nine",
+				AccessTokenExpiresAt: time.Now().Add(time.Hour),
+			}, PortalCacheFileDestination("https://nine.awsapps.com/start", "ap-southeast-2", "access-token"))
+
+			oldStdoutTTY := stdoutIsTerminal
+			stdoutIsTerminal = func() bool { return tt.isTTY }
+			t.Cleanup(func() { stdoutIsTerminal = oldStdoutTTY })
+
+			exp := time.Now().Add(time.Hour).UnixMilli()
+			initClients := func(region string) (ssooidciface.SSOOIDCAPI, ssoiface.SSOAPI) {
+				switch region {
+				case "ap-southeast-2":
+					return trackingOIDCClient{token: "unused"}, trackingSSOClient{
+						listAccountsFn: func(_ *sso.ListAccountsInput) (*sso.ListAccountsOutput, error) {
+							return &sso.ListAccountsOutput{
+								AccountList: []*sso.AccountInfo{
+									{AccountId: aws.String("111111111111"), AccountName: aws.String("nine-acct")},
+								},
+							}, nil
+						},
+					}
+				case "us-east-1":
+					_, _ = os.Stdout.WriteString("INIT_STREAMCO\n")
+					return trackingOIDCClient{
+							token:      "token-streamco",
+							onRegister: func() { _, _ = os.Stdout.WriteString("AUTH_STREAMCO\n") },
+						}, trackingSSOClient{
+							listAccountsFn: func(_ *sso.ListAccountsInput) (*sso.ListAccountsOutput, error) {
+								return &sso.ListAccountsOutput{
+									AccountList: []*sso.AccountInfo{
+										{AccountId: aws.String("222222222222"), AccountName: aws.String("streamco-acct")},
+									},
+								}, nil
+							},
+							listAccountRolesOutput: sso.ListAccountRolesOutput{
+								RoleList: []*sso.RoleInfo{
+									{AccountId: aws.String("222222222222"), RoleName: aws.String("StreamcoAdmin")},
+								},
+							},
+							getRoleCredentialsOutput: sso.GetRoleCredentialsOutput{
+								RoleCredentials: &sso.RoleCredentials{
+									AccessKeyId:     aws.String("AKIASTREAMCO"),
+									SecretAccessKey: aws.String("secret"),
+									SessionToken:    aws.String("session"),
+									Expiration:      &exp,
+								},
+							},
+						}
+				default:
+					t.Fatalf("unexpected region %q", region)
+					return nil, nil
+				}
+			}
+
+			selector := &tabSwitchMockPrompt{
+				tabResponses: []struct {
+					index int
+					err   error
+				}{
+					{err: ErrSwitchPortal},
+					{index: 0, err: nil},
+				},
+			}
+
+			out := captureMainStdout(t, func() {
+				err := runInteractivePortalFlow(
+					cfg,
+					initialPortal,
+					SortedPortalNames(cfg),
+					Time{},
+					"streamco-dev",
+					configPath,
+					false,
+					true,
+					false,
+					selector,
+					initClients,
+				)
+				if err != nil {
+					t.Fatalf("runInteractivePortalFlow failed: %v", err)
+				}
+			})
+
+			if !tt.isTTY {
+				if strings.Contains(out, ansiClearPrevLine) {
+					t.Errorf("non-tty output must not contain ANSI redraw, got %q", out)
+				}
+				if !strings.Contains(out, "Portal: [nine]  streamco") || !strings.Contains(out, "Portal: nine  [streamco]") {
+					t.Errorf("expected both portal lines in output, got %q", out)
+				}
+				return
+			}
+
+			if got := strings.Count(out, ansiClearPrevLine); got != 1 {
+				t.Fatalf("ANSI redraw count = %d, want 1; output=%q", got, out)
+			}
+			firstPortalIdx := strings.Index(out, "Portal: [nine]  streamco")
+			redrawIdx := strings.Index(out, ansiClearPrevLine)
+			initIdx := strings.Index(out, "INIT_STREAMCO")
+			authIdx := strings.Index(out, "AUTH_STREAMCO")
+			secondPortalIdx := strings.Index(out, "Portal: nine  [streamco]")
+			if !(firstPortalIdx >= 0 && firstPortalIdx < redrawIdx && redrawIdx < initIdx && initIdx < authIdx && authIdx < secondPortalIdx) {
+				t.Errorf("unexpected output ordering (first=%d redraw=%d init=%d auth=%d second=%d): %q",
+					firstPortalIdx, redrawIdx, initIdx, authIdx, secondPortalIdx, out)
+			}
+		})
 	}
 }

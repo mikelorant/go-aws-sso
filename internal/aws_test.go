@@ -46,6 +46,20 @@ func (p *stubTabPrompt) SelectOrSwitchPortal(_ string, _ []string, _ func(input 
 	return p.selectIndex, "", nil
 }
 
+type stubPlainPrompt struct {
+	selectCalls int
+	selectIndex int
+}
+
+func (p *stubPlainPrompt) Select(_ string, _ []string, _ func(input string, index int) bool) (int, string) {
+	p.selectCalls++
+	return p.selectIndex, ""
+}
+
+func (p *stubPlainPrompt) Prompt(_ string, _ string) string {
+	return ""
+}
+
 func captureStdout(t *testing.T, fn func()) string {
 	t.Helper()
 	orig := os.Stdout
@@ -135,6 +149,33 @@ func TestRetrieveAccountInfoWithPortalSwitch(t *testing.T) {
 		}
 		if !strings.Contains(out, "Hint: fuzzy search supported. To choose one account directly just enter #{Int}.") {
 			t.Errorf("expected single-portal hint line, got %q", out)
+		}
+	})
+
+	t.Run("multi-portal falls back to Select for non-PortalTabSelector Prompt", func(t *testing.T) {
+		sel := &stubPlainPrompt{selectIndex: 1}
+		var acct *sso.AccountInfo
+		var switched bool
+
+		out := captureStdout(t, func() {
+			var awsErr error
+			acct, awsErr, switched = RetrieveAccountInfoWithPortalSwitch(info, client, sel, []string{"nine", "streamco"}, "nine")
+			if awsErr != nil {
+				t.Fatalf("unexpected awsErr: %v", awsErr)
+			}
+		})
+
+		if switched {
+			t.Fatal("expected switchPortal == false")
+		}
+		if acct == nil || aws.StringValue(acct.AccountName) != "beta" {
+			t.Fatalf("expected sorted account 'beta', got %+v", acct)
+		}
+		if sel.selectCalls != 1 {
+			t.Fatalf("Select calls = %d, want 1", sel.selectCalls)
+		}
+		if !strings.Contains(out, "Portal: [nine]  streamco") {
+			t.Errorf("expected portal tab line in output, got %q", out)
 		}
 	})
 }
