@@ -23,6 +23,7 @@ homebrew_casks:
   - repository:
       owner: mikelorant
       name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
     directory: Casks
     homepage: https://github.com/mikelorant/go-aws-sso
     description: "Interactive CLI tool for AWS Single Sign-On (SSO)"
